@@ -180,6 +180,7 @@ class SrtMessagesInstrumentedTest {
             val recovered = workers.submit(Callable {
                 val packet = ByteArray(188)
                 val bytes = ByteBuffer.wrap(packet)
+                val expected = ByteArray(7 * 188) { 0xff.toByte() }
                 var last = 11
                 var restart = -1
                 while (restart < 0 || last < restart + 10 || last < previous) {
@@ -187,9 +188,15 @@ class SrtMessagesInstrumentedTest {
                     for (part in 0 until 7) {
                         var n = 0
                         while (n < packet.size) n += c.source.read(packet, n, packet.size - n).also { check(it > 0) }
-                        if (part == 0) id = bytes.getInt(24)
+                        if (part == 0) {
+                            id = bytes.getInt(24)
+                            picture(id, expected)
+                        }
                         assertEquals(id, bytes.getInt(24))
                         assertEquals((id * 7 + part) and 15, packet[3].toInt() and 15)
+                        for (i in packet.indices) {
+                            check(packet[i] == expected[part * 188 + i]) { "damaged picture $id part $part byte $i" }
+                        }
                         if (part == 0 && id != last + 1) {
                             assertTrue("non-monotonic restart $last -> $id", id > last)
                             assertEquals("dependent picture after gap at $id", 0, id % 10)
