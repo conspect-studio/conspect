@@ -60,7 +60,8 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
         }
 
         sequence = sequence.saturating_add(1);
-        let mut command = std::process::Command::new("ffmpeg");
+        let mut command = std::process::Command::new("/usr/bin/ffmpeg");
+        command.env_clear();
         command.args([
             "-hide_banner",
             "-stdin",
@@ -139,10 +140,10 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
             .spawn()
         {
             Ok(mut child) => {
-                shared.set(State::Recording, None);
+                shared.set(State::Waiting, None);
                 let mut last_progress = Instant::now();
                 let mut last_bytes = 0_u64;
-                let mut last_segment = None;
+                let mut last_segment: Option<String> = None;
                 let attempt_prefix = format!("{}_{attempt}_", safe_name(&source.id));
                 loop {
                     if shared.stop.load(Ordering::Acquire) {
@@ -164,7 +165,13 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
                         break;
                     }
                     match child.try_wait() {
-                        Ok(Some(_status)) => break,
+                        Ok(Some(status)) => {
+                            shared.set(
+                                State::Failing,
+                                Some(format!("HEVC encoder exited: {status}")),
+                            );
+                            break;
+                        }
                         Ok(None) => {
                             let space = multiview_telemetry::recording_disk::probe(&folder);
                             let admission = match disk.check(space) {
@@ -199,7 +206,19 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
                                     if last_segment.as_deref() != Some(segment.as_str())
                                         || bytes > last_bytes
                                     {
-                                        last_segment = Some(segment);
+                                        if let Some(old) = last_segment.replace(segment.clone()) {
+                                            if old != segment {
+                                                if let Ok(meta) = folder.join(old).metadata() {
+                                                    shared.files.fetch_add(1, Ordering::AcqRel);
+                                                    shared
+                                                        .bytes
+                                                        .fetch_add(meta.len(), Ordering::AcqRel);
+                                                }
+                                            }
+                                        }
+                                        if bytes > 0 {
+                                            shared.set(State::Recording, None);
+                                        }
                                         last_bytes = bytes;
                                         last_progress = Instant::now();
                                     }
@@ -218,21 +237,12 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
                                 }
                                 next_prune = Instant::now() + RETENTION_CHECK;
                             }
-                            std::thread::sleep(Duration::from_millis(250));
+                            std::thread::sleep(Duration::from_secs(1));
                         }
-                        Err(_) => break,
-                    }
-                }
-                if let Ok(entries) = std::fs::read_dir(&folder) {
-                    let prefix = format!("{}_{attempt}_", safe_name(&source.id));
-                    for entry in entries.filter_map(Result::ok) {
-                        let name = entry.file_name();
-                        let name = name.to_string_lossy();
-                        if name.starts_with(&prefix) && name.ends_with(".mkv") {
-                            if let Ok(metadata) = entry.metadata() {
-                                shared.files.fetch_add(1, Ordering::AcqRel);
-                                shared.bytes.fetch_add(metadata.len(), Ordering::AcqRel);
-                            }
+                        Err(_) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
                         }
                     }
                 }
@@ -240,7 +250,6 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
             Err(_) => shared.set(State::Failing, Some("ffmpeg could not start".to_owned())),
         }
         if !shared.stop.load(Ordering::Acquire) {
-            shared.set(State::Waiting, None);
             wait_or_stop(&shared, RESTART_DELAY);
         }
     }
