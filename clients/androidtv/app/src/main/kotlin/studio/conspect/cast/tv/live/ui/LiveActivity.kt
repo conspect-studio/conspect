@@ -226,8 +226,15 @@ class LiveActivity : Activity() {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
 
+    private var layoutFixture: LiveLayoutFixture? = null
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        layoutFixture = LiveLayoutFixtures.current
+        if (layoutFixture != null) {
+            build()
+            return
+        }
         val engineId = intent.getStringExtra(EXTRA_ENGINE)
         val objectId = intent.getStringExtra(EXTRA_OBJECT)
         val active = LiveService.activeIntent?.takeIf { it.engineId == engineId && it.objectId == objectId }
@@ -262,6 +269,7 @@ class LiveActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        if (layoutFixture != null) return
         bindService(Intent(this, LiveService::class.java), conn, 0)
     }
 
@@ -276,6 +284,7 @@ class LiveActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (layoutFixture != null) { render(); return }
         resumed = true
         studio.conspect.cast.tv.live.service.LivePreview.listenForCameraRelease(serviceCameraReleased)
         service?.screenVisible(true)
@@ -287,6 +296,7 @@ class LiveActivity : Activity() {
     }
 
     override fun onPause() {
+        if (layoutFixture != null) { super.onPause(); return }
         resumed = false
         studio.conspect.cast.tv.live.service.LivePreview.unlistenForCameraRelease(serviceCameraReleased)
         root.removeCallbacks(meterTick)
@@ -299,6 +309,7 @@ class LiveActivity : Activity() {
     }
 
     override fun onStop() {
+        if (layoutFixture != null) { super.onStop(); return }
         service?.unobserve(listener)
         runCatching { unbindService(conn) }
         service = null
@@ -348,8 +359,8 @@ class LiveActivity : Activity() {
             contentDescription = "Camera preview"
             // Aspect kept at every size and rotation, upright, with bars (lead, run 51862616491: square in portrait,
             // 7:1 in landscape): the stretch is undone and the display's turn taken back (LiveLayout.previewFit).
-            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ -> fitPreview(v as android.view.TextureView) }
-            surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
+            if (layoutFixture == null) addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ -> fitPreview(v as android.view.TextureView) }
+            if (layoutFixture == null) surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(t: android.graphics.SurfaceTexture, w: Int, h: Int) {
                     t.setDefaultBufferSize(1280, 720)
                     previewSurface = android.view.Surface(t)
@@ -435,7 +446,7 @@ class LiveActivity : Activity() {
             isOpaque = false
             // No background here: TextureView throws on any non-null background (targetSdk >= 24), which crashed
             // this screen on open (run 51856589238). pipBox draws the outline.
-            surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
+            if (layoutFixture == null) surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
                 private val slot = studio.conspect.cast.tv.live.service.ReturnPreview.slot
                 private val leases = java.util.IdentityHashMap<android.graphics.SurfaceTexture,
                     studio.conspect.cast.tv.live.media.ReturnSurfaceLease<android.view.Surface>>()
@@ -655,22 +666,24 @@ class LiveActivity : Activity() {
      * The running broadcast when it is not the source this screen was opened for (Back, then a connection to another
      * studio). The service's state and controls are that broadcast's, so the screen must carry its name.
      */
-    private fun otherBroadcast(): LiveIntent? = LiveService.activeIntent?.takeIf {
-        it.engineId != intent.getStringExtra(EXTRA_ENGINE) || it.objectId != intent.getStringExtra(EXTRA_OBJECT)
-    }
+    private fun otherBroadcast(): LiveIntent? = otherLiveBroadcast(
+        if (layoutFixture == null) LiveService.activeIntent else layoutFixture?.active,
+        intent.getStringExtra(EXTRA_ENGINE), intent.getStringExtra(EXTRA_OBJECT),
+    )
 
     private fun paintStudio() {
         val other = otherBroadcast()
         // The away note was about the other broadcast: it must not stay once the name changes back.
         if (showedOther && other == null) awayNote = null
         showedOther = other != null
-        studioChip.text = (if (other != null) other.destination else intent.getStringExtra(EXTRA_DESTINATION)) ?: "Studio"
+        studioChip.text = liveStudioLabel(other, intent.getStringExtra(EXTRA_DESTINATION))
     }
 
     private fun render() {
         if (!::slots.isInitialized) return
         paintStudio()
-        val f = facts()
+        val fixture = layoutFixture
+        val f = fixture?.facts ?: facts()
         val s = LiveScreenModel.screen(f)
         chip.text = s.chip.text
         val chipRow = chip.parent as View
@@ -691,18 +704,21 @@ class LiveActivity : Activity() {
         readinessChip.contentDescription = s.readinessTitle?.let { "$it. Open the list" }
         readinessChip.setCompoundDrawablesRelative(icon(R.drawable.ic_warning, 20, AMBER), null, icon(R.drawable.ic_chevron, 18, AMBER), null)
         // No picture: never an empty panel without the reason. Before the first frame: "Starting camera…".
-        val why = s.noPicture ?: if (!pictureSeen) "Starting camera…" else null
+        val why = s.noPicture ?: if (fixture == null && !pictureSeen) "Starting camera…" else null
         noPicture.visibility = if (why != null) View.VISIBLE else View.GONE
         noPicture.text = why
         // ISO: format and time left while choosing or recording (board r4-04).
-        val isoShown = wantIso || f.iso || (service?.state()?.mode as? LiveMode.Running)?.iso == true
+        val isoShown = if (fixture != null) f.isoWanted else wantIso || f.iso || (service?.state()?.mode as? LiveMode.Running)?.iso == true
         isoInfo.visibility = if (isoShown && s.noPicture == null) View.VISIBLE else View.GONE
-        if (isoShown) isoInfo.text = isoLine(f.micWanted)
+        if (isoShown) isoInfo.text = isoLine(f.micWanted, fixture != null)
         // The sign-in chain ends 30 days after sign-in (server rule): said in the last days, never a stop.
         // A broadcast that runs makes the last one's outcome history: dropped at once, and from the store.
-        if (f.phase != LivePhase.IDLE && outcomeNote != null) { outcomeNote = null; OutcomeStore(LiveService.outcomeFile(this)).clear() }
-        val past = LiveScreenModel.pastNote(awayNote, outcomeNote, f.phase)
-        val candidate = s.banner ?: past ?: studio.conspect.cast.tv.live.service.LiveConnection.chain()?.text
+        if (fixture == null && f.phase != LivePhase.IDLE && outcomeNote != null) {
+            outcomeNote = null
+            OutcomeStore(LiveService.outcomeFile(this)).clear()
+        }
+        val past = if (fixture == null) LiveScreenModel.pastNote(awayNote, outcomeNote, f.phase) else null
+        val candidate = s.banner ?: past ?: if (fixture == null) studio.conspect.cast.tv.live.service.LiveConnection.chain()?.text else null
         // Lead (run 51983225529, on 902ba909): the banner lies over the bottom of the picture, so every note can be
         // put away with its cross, keyed on its kind (Screen.bannerKey): it shows again when that state ends and
         // starts again, a battery band is crossed, or a refusal names another part.
@@ -772,9 +788,11 @@ class LiveActivity : Activity() {
             val sizes = LiveLayout.slotSizes(widthDp.toInt(), side)
             for (b in s.buttons) slots.addView(slot(b, sizes, widthDp.toInt()), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
-        if (::previewView.isInitialized) fitPreview(previewView)
-        stateLine(s, why, note)
-        if (studio.conspect.cast.tv.BuildConfig.DEBUG) slots.post { controlsLine() }
+        if (fixture == null) {
+            if (::previewView.isInitialized) fitPreview(previewView)
+            stateLine(s, why, note)
+            if (studio.conspect.cast.tv.BuildConfig.DEBUG) slots.post { controlsLine() }
+        }
     }
 
     private val shownControls = mutableListOf<Pair<String, View>>()
@@ -847,8 +865,8 @@ class LiveActivity : Activity() {
     }
 
     /** "ISO 1080p30 · 5 Mb/s" and the time left on this phone's free space (IsoCapacity's estimate). */
-    private fun isoLine(mic: Boolean): String {
-        val free = runCatching { noBackupFilesDir.usableSpace }.getOrNull()
+    private fun isoLine(mic: Boolean, fixture: Boolean = false): String {
+        val free = if (fixture) 1_000_000_000L else runCatching { noBackupFilesDir.usableSpace }.getOrNull()
         val secs = free?.let { studio.conspect.cast.tv.iso.IsoCapacity.secondsLeft(it, mic) }
         val left = when {
             secs == null -> "Free space unknown"
@@ -940,6 +958,7 @@ class LiveActivity : Activity() {
     // ---- actions -------------------------------------------------------------------------------------------------
 
     private fun tap(slot: Slot) {
+        if (layoutFixture != null) return
         when (slot) {
             Slot.GO_LIVE -> goLive()
             Slot.MIC -> if (service?.state()?.mode is LiveMode.Running) service?.toggleMute() else { wantMic = !wantMic; render() }
@@ -957,6 +976,7 @@ class LiveActivity : Activity() {
     }
 
     private fun held(slot: Slot) {
+        if (layoutFixture != null) return
         when (slot) {
             Slot.STOP_LIVE -> service?.stopLive()
             Slot.STOP_ISO -> startService(Intent(this, LiveService::class.java).setAction(LiveService.ACTION_STOP_ISO))
@@ -966,6 +986,7 @@ class LiveActivity : Activity() {
 
     /** Assistive technology cannot hold: it gets a plain confirm, with Keep sending as the default. */
     private fun confirm(slot: Slot) {
+        if (layoutFixture != null) return
         val live = slot == Slot.STOP_LIVE
         val running = service?.state()?.mode as? LiveMode.Running
         AlertDialog.Builder(this)
@@ -1078,6 +1099,7 @@ class LiveActivity : Activity() {
     // ---- readiness list (opened from the chip) -------------------------------------------------------------------
 
     private fun readiness() {
+        if (layoutFixture != null) return
         val rows = Readiness.rows(ReadinessProbe.facts(this, wantCamera = wantCamera, wantMic = useMic, wantIso = wantIso))
         val (check, ok) = ReadinessList.items(rows)
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(12), dp(20), dp(16)) }

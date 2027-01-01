@@ -1,0 +1,40 @@
+package studio.conspect.cast.tv.live
+
+import studio.conspect.cast.tv.live.ui.LiveScreenModel
+import studio.conspect.cast.tv.live.ui.ScreenFacts
+import studio.conspect.cast.tv.live.ui.Slot
+import studio.conspect.cast.tv.live.ui.liveStudioLabel
+import studio.conspect.cast.tv.live.ui.otherLiveBroadcast
+
+/** Fail before capture if the fixture no longer exercises the intended production state. */
+internal fun verifyLiveReviewState(name: String, facts: ScreenFacts) {
+    val screen = LiveScreenModel.screen(facts)
+    check(screen.meterInRow == (facts.fontScale == 1f))
+    fun hasStop(slot: Slot) = screen.buttons.any { it.slot == slot && it.enabled && it.hold }
+    if (name != "interrupted-preview") check(hasStop(Slot.STOP_LIVE))
+    when (name) {
+        "iso-only-muted" -> {
+            check(screen.micLabel == "ISO only" && hasStop(Slot.STOP_ISO))
+            check(screen.banner == "Muted for live · still recording to ISO")
+        }
+        "battery" -> check(screen.banner != null && screen.banner == facts.batteryWarning)
+        "sound-lost" -> {
+            check(!facts.muted && screen.chip.text == "Sending camera · mic stopped")
+            check(screen.banner == "Mic stopped: no mic samples")
+        }
+        "retry-stall" -> {
+            check(screen.chip.text == "Not sending · still trying" && hasStop(Slot.STOP_ISO))
+            check(screen.banner == "ISO opening, retrying or stalled")
+        }
+        "interrupted-preview" -> {
+            check(screen.noPicture == "Camera preview is off after interruption")
+            check(screen.buttons.any { it.slot == Slot.GO_LIVE && it.enabled && !it.hold })
+        }
+        "studio-identity" -> with(LiveReviewStudioIdentity) {
+            val other = otherLiveBroadcast(active, incomingEngine, incomingSource)
+            check(liveStudioLabel(other, incomingName) == activeName)
+        }
+        "iso-storage-failure" -> check(screen.banner != null && screen.banner == facts.isoProblem)
+        else -> error("Unknown Live review case: $name")
+    }
+}
