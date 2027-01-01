@@ -35,6 +35,8 @@ OK_RUN = (
 )
 
 SRT_NAMES = tuple(sorted(es.SRT_METHODS))
+STALL = "aTenSecondReaderStallRecoversAtAWholeKeyframe"
+METRIC = "INSTRUMENTATION_STATUS: srt_stall=4800,3210,1048576\nINSTRUMENTATION_STATUS_CODE: 2\n"
 HEAD = "a" * 40
 
 
@@ -49,7 +51,8 @@ def srt_run(names=SRT_NAMES, *, cls=None, code="0", total=es.SRT_EXPECTED_TESTS,
                 f"INSTRUMENTATION_STATUS_CODE: {status}\n")
     if tail is None:
         tail = f"\n{SRT_SUMMARY}\n\nINSTRUMENTATION_CODE: -1\n"
-    return "".join(record(name, "1") + record(name, code if name == names[-1] else "0") for name in names) + tail
+    return "".join(record(name, "1") + (METRIC if name == STALL else "")
+                   + record(name, code if name == names[-1] else "0") for name in names) + tail
 
 
 def make_transfer(root: pathlib.Path, *, app=b"app-apk", test=b"test-apk") -> pathlib.Path:
@@ -688,6 +691,14 @@ class LaunchAndInstrumentTests(unittest.TestCase):
 
 
 class SrtResultTests(unittest.TestCase):
+    def test_stall_evidence_is_mandatory_and_scoped(self):
+        for bad in ("", METRIC * 2, METRIC.replace("4800", "1593"), METRIC.replace("3210", "3211"),
+                    METRIC.replace("1048576", "16777217"), METRIC.replace("1048576", "-1"), METRIC.splitlines(True)[0]):
+            with self.subTest(bad=bad), self.assertRaises(es.Fail):
+                es.parse_srt(srt_run().replace(METRIC, bad), 0)
+        with self.assertRaises(es.Fail):
+            es.parse_srt(METRIC + srt_run().replace(METRIC, ""), 0)
+
     def test_all_required_passes_of_the_class_are_accepted(self):
         self.assertEqual(es.parse_srt(srt_run(), 0), sorted(SRT_NAMES))
         self.assertEqual(es.parse_srt(srt_run().replace("\n", "\r\n"), 0), sorted(SRT_NAMES))

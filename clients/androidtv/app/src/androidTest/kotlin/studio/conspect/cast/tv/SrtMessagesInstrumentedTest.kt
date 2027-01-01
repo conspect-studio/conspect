@@ -214,8 +214,11 @@ class SrtMessagesInstrumentedTest {
             peak = maxOf(peak, used())
             if (sender.isDone) sender.soon()
             assertTrue("expected one to three loss events, got $losses", losses.get() in 1..3)
-            android.util.Log.i("SrtStall", "sent=$count restart=$recovered heapGrowth=${peak - baseline} bytes")
             assertTrue("Java heap grew by ${peak - baseline} bytes", peak - baseline <= 16L * 1024 * 1024)
+            // Raw instrumentation output is retained on success; general logcat is not.
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+                putString("srt_stall", "$count,$recovered,${peak - baseline}")
+            })
         } finally {
             sender.cancel(true)
         }

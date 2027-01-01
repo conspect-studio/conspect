@@ -435,7 +435,24 @@ def parse_srt(out: str, rc: int) -> list[str]:
     passed, fields = [], {}
     active = None
     finished = False
+    measured = False
+    pending_metric = False
     for line in (raw.rstrip("\r") for raw in out.splitlines()):
+        if pending_metric:
+            if line != "INSTRUMENTATION_STATUS_CODE: 2":
+                raise Fail("instrument-status", "unterminated SRT stall measurement")
+            pending_metric = False
+            measured = True
+            continue
+        if line.startswith("INSTRUMENTATION_STATUS: srt_stall="):
+            metric = re.fullmatch(r"INSTRUMENTATION_STATUS: srt_stall=(\d{1,10}),(\d{1,10}),(\d{1,12})", line)
+            if measured or fields or active != "aTenSecondReaderStallRecoversAtAWholeKeyframe" or not metric:
+                raise Fail("instrument-status", "unexpected SRT stall measurement")
+            sent, restart, growth = map(int, metric.groups())
+            if sent * 7 * 188 <= 2 * 1024 * 1024 or restart <= 11 or restart % 10 or growth > 16 * 1024 * 1024:
+                raise Fail("instrument-status", "invalid SRT stall load, restart or heap growth")
+            pending_metric = True
+            continue
         if finished and line.strip():
             raise Fail("instrument-status", "unexpected output after the SRT runner finished")
         if line.startswith("INSTRUMENTATION_CODE:"):
@@ -466,7 +483,7 @@ def parse_srt(out: str, rc: int) -> list[str]:
             fields = {}
         elif line.startswith("INSTRUMENTATION_STATUS_CODE:"):
             raise Fail("instrument-status", "malformed SRT status code")
-    if not finished or active is not None or fields:
+    if not measured or not finished or active is not None or fields:
         raise Fail("instrument-status", "unfinished SRT status record")
     if set(passed) != SRT_METHODS:
         raise Fail("instrument-count", f"the passing tests are not {SRT_EXPECTED_TESTS} different ones: {passed}")
