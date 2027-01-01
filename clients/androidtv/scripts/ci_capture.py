@@ -72,6 +72,7 @@ PLAYBACK_SHOTS = ("05-playback", "06-track-menu", "07-audio-switched", "08-track
                   "09-track-menu-font-1.3", "10-track-menu-font-1.3-last-row")
 PLAYBACK_TEST_CLASS = "studio.conspect.cast.tv.PlaybackCaptureInstrumentedTest"
 PLAYBACK_PHASE_DEADLINE = 240
+SRT_LOG = "srt-messages.log"  # the SRT receive class of the smoke (#834), in logs and in the evidence
 # Row selectors (#849): each row's content description is "<Group>: <label>, selected|not selected" (Audio rows, then
 # Subtitles: Off and one per text group); the focus ring is the node's `focused` attribute, separate from "selected".
 ROW_DESC = re.compile(r"(Audio|Subtitles): (.+), (selected|not selected)")
@@ -869,6 +870,26 @@ def device_record(device: Device) -> dict:
     }
 
 
+def srt_attestation(log_path: pathlib.Path, head: str) -> dict:
+    """The SRT receive run as its own log proves it. Its APK is the debug one, not the captured release."""
+    data = log_path.read_bytes()
+    return es.srt_record(data.decode("utf-8"), head) | {
+        "variant": "debug (not the captured build)", "log": SRT_LOG, "log_sha256": hashlib.sha256(data).hexdigest()}
+
+
+def require_srt(record: dict, staged: pathlib.Path) -> None:
+    """The five tests passed at this head, on this device's ABI, with the smoke's own APKs, and the log is that run's."""
+    srt = record.get("srt_messages") or {}
+    smoke_apks = record["smoke"]["apk_sha256"]
+    if (srt.get("result") != "passed" or srt.get("test_class") != es.SRT_TEST_CLASS
+            or len(set(srt.get("tests", []))) != es.SRT_EXPECTED_TESTS
+            or srt.get("head_sha") != record["head_sha"] or srt.get("app_abi") != record["device"]["abi"]
+            or sorted(smoke_apks) != sorted([f"{srt.get('app_apk_sha256')}  {es.APP_APK}",
+                                             f"{srt.get('test_apk_sha256')}  {es.TEST_APK}"])
+            or hashlib.sha256((staged / SRT_LOG).read_bytes()).hexdigest() != srt.get("log_sha256")):
+        raise fail("SRT receive qualification is not attested for this head, ABI and APK pair")
+
+
 def require_attested(record: dict, staged: pathlib.Path) -> None:
     """Refuse to publish unless every provenance field is present and the staged images are the ones recorded."""
     empty: list[str] = []
@@ -885,6 +906,7 @@ def require_attested(record: dict, staged: pathlib.Path) -> None:
         raise fail(f"missing attestations: {empty}")
     if record["device"]["leanback"] != "true" or record["smoke"]["result"] != "passed":
         raise fail("leanback or smoke result not attested")
+    require_srt(record, staged)
     shots = record["screenshots"]
     if [shot["file"] for shot in shots] != [f"{name}.png" for name in SHOTS]:
         raise fail("screenshot set is incomplete")
@@ -919,6 +941,7 @@ def run(out: pathlib.Path) -> None:
         staged = work / "evidence"
         staged.mkdir()
         record = collect(head, work, staged, logs)
+        shutil.copy(logs / SRT_LOG, staged / SRT_LOG)
         require_attested(record, staged)
         (staged / "provenance.json").write_text(json.dumps(record, indent=2) + "\n")
         shutil.copy(logs / "smoke.log", staged / "smoke.log")
@@ -954,12 +977,13 @@ def collect(head: str, work: pathlib.Path, staged: pathlib.Path, logs: pathlib.P
             log("boot completed")
             smoke = subprocess.run(
                 [sys.executable, str(es.ROOT / "scripts/emulator_smoke.py"), "smoke", str(apks),
-                 "--serial", SERIAL, "--avd", AVD],
+                 "--serial", SERIAL, "--avd", AVD, "--srt-log", str(logs / SRT_LOG), "--head", head],
                 capture_output=True, text=True, timeout=1500, check=False)
             (logs / "smoke.log").write_text(smoke.stdout + smoke.stderr)
             print(smoke.stdout + smoke.stderr, flush=True)
             if smoke.returncode != 0:
                 raise fail("emulator_smoke.py failed (see smoke.log)")
+            srt = srt_attestation(logs / SRT_LOG, head)
             install_release(device, signed, release["signed_apk_sha256"])
             idle_shots = captures(device, staged)
             playback = playback_captures(device, staged, work / "androidTest-testsigned.apk",
@@ -973,6 +997,7 @@ def collect(head: str, work: pathlib.Path, staged: pathlib.Path, logs: pathlib.P
                 "smoke": {"result": "passed", "variant": "debug (not the captured build)",
                           "apk_sha256": (apks / es.CHECKSUMS).read_text().splitlines(),
                           "tests": es.EXPECTED_TESTS, "log": "smoke.log"},
+                "srt_messages": srt,
                 "screenshots": idle_shots,
                 "playback": playback,
                 "unreached_states": UNREACHED,

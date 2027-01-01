@@ -264,6 +264,13 @@ class HomeTests(unittest.TestCase):
             self.leave(LAUNCHER, key_exit=1)
 
 
+def srt_record():
+    return {"result": "passed", "test_class": cc.es.SRT_TEST_CLASS, "tests": ["a", "b", "c", "d", "e"], "app_abi": "x86_64",
+            "head_sha": "a" * 40, "app_apk_sha256": "d" * 64, "test_apk_sha256": "e" * 64,
+            "variant": "debug (not the captured build)", "log": "srt-messages.log",
+            "log_sha256": cc.hashlib.sha256(b"srt").hexdigest()}
+
+
 def complete_record(staged):
     shots = []
     for name in cc.SHOTS:
@@ -273,9 +280,10 @@ def complete_record(staged):
     for name in cc.PLAYBACK_SHOTS:
         (staged / f"{name}.png").write_bytes(name.encode())
         playback.append({"file": f"{name}.png", "sha256": cc.hashlib.sha256(name.encode()).hexdigest()})
-    return {"run_url": "u", "device": {"leanback": "true", "locale": "en-US", "play_services_installed": False},
+    return {"run_url": "u", "device": {"leanback": "true", "locale": "en-US", "abi": "x86_64", "play_services_installed": False},
             "captured_build": {"variant": "release", "debuggable": False, "signed_apk_sha256": "a" * 64},
-            "smoke": {"result": "passed"}, "screenshots": shots,
+            "head_sha": "a" * 40, "smoke": {"result": "passed", "apk_sha256": [f"{'d' * 64}  app-debug.apk", f"{'e' * 64}  app-debug-androidTest.apk"]},
+            "srt_messages": srt_record(), "screenshots": shots,
             "playback": {"kind": "k", "screenshots": playback, "target_sha256": "a" * 64, "test_apk_sha256": "b" * 64}}
 
 
@@ -294,6 +302,7 @@ class PublicationTests(unittest.TestCase):
     def collector(self, change=lambda record, staged: None, error=None):
         def collect(head, work, staged, logs):
             (logs / "smoke.log").write_text("smoke")
+            (logs / "srt-messages.log").write_text("srt")
             record = complete_record(staged)
             change(record, staged)
             if error:
@@ -304,7 +313,8 @@ class PublicationTests(unittest.TestCase):
     def test_success_publishes_screenshots_and_provenance(self):
         code, files = self.run_main(self.collector())
         self.assertEqual(code, 0)
-        self.assertEqual(files, sorted(["logs/smoke.log", "evidence/smoke.log", "evidence/provenance.json",
+        self.assertEqual(files, sorted(["logs/smoke.log", "logs/srt-messages.log", "evidence/smoke.log",
+                                        "evidence/srt-messages.log", "evidence/provenance.json",
                                         *(f"evidence/{name}.png" for name in cc.SHOTS + cc.PLAYBACK_SHOTS)]))
 
     def test_any_failure_or_missing_attestation_leaves_logs_only(self):
@@ -318,6 +328,14 @@ class PublicationTests(unittest.TestCase):
             "no run url": self.collector(lambda r, s: r.update(run_url="")),
             "not leanback": self.collector(lambda r, s: r["device"].update(leanback="false")),
             "smoke failed": self.collector(lambda r, s: r["smoke"].update(result="failed")),
+            "srt missing": self.collector(lambda r, s: r.pop("srt_messages")),
+            "srt failed": self.collector(lambda r, s: r["srt_messages"].update(result="failed")),
+            "srt four tests": self.collector(lambda r, s: r["srt_messages"]["tests"].pop()),
+            "srt other class": self.collector(lambda r, s: r["srt_messages"].update(test_class=cc.es.TEST_CLASS)),
+            "srt other head": self.collector(lambda r, s: r["srt_messages"].update(head_sha="b" * 40)),
+            "srt other abi": self.collector(lambda r, s: r["srt_messages"].update(app_abi="arm64-v8a")),
+            "srt other app": self.collector(lambda r, s: r["srt_messages"].update(app_apk_sha256="f" * 64)),
+            "srt other log": self.collector(lambda r, s: r["srt_messages"].update(log_sha256="f" * 64)),
             "debug target": self.collector(lambda r, s: r["captured_build"].update(debuggable=True)),
             "changed target": self.collector(lambda r, s: r["playback"].update(target_sha256="c" * 64)),
             "missing shot": self.collector(drop),
@@ -327,7 +345,7 @@ class PublicationTests(unittest.TestCase):
         }
         for name, collect in cases.items():
             with self.subTest(name):
-                self.assertEqual(self.run_main(collect), (1, ["logs/smoke.log"]))
+                self.assertEqual(self.run_main(collect), (1, ["logs/smoke.log", "logs/srt-messages.log"]))
 
 
 BADGING = "package: name='studio.conspect.cast.tv' versionCode='1' versionName='0.1.0' platformBuildVersionName=''\n"
@@ -705,6 +723,25 @@ class FeedTests(unittest.TestCase):
         self.assertNotIn("HostnameVerifier", test)
         self.assertNotIn("capture-ack", test)
         self.assertIn("ack-$", test)
+
+
+class SrtQualificationTests(unittest.TestCase):
+    def test_capture_asks_the_smoke_for_the_srt_class_and_reads_the_kept_log(self):
+        import inspect
+        source = inspect.getsource(cc.collect)
+        self.assertIn('"--srt-log", str(logs / SRT_LOG), "--head", head', source)
+        self.assertLess(source.index("smoke.returncode != 0"), source.index("srt_attestation("))
+        self.assertLess(source.index("srt_attestation("), source.index("install_release("))
+
+    def test_attestation_comes_from_the_log_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = pathlib.Path(tmp) / cc.SRT_LOG
+            log.write_text("not a run")
+            with self.assertRaises(cc.es.Fail):
+                cc.srt_attestation(log, "a" * 40)
+
+    def test_log_is_covered_by_the_failure_upload(self):
+        self.assertTrue(pathlib.PurePath(cc.SRT_LOG).match("*.log"))
 
 
 class ReleasePlaybackTests(unittest.TestCase):

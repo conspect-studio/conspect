@@ -58,7 +58,7 @@ adb install -r app-debug.apk
   and unwraps the 33-bit cycle (needs an emulator or a TV; CI does not run it).
 - `app/src/androidTest/.../SrtMessagesInstrumentedTest`: the real `SrtDataSource` over loopback SRT: packet sequences in
   use, a real gap restarting at the next keyframe, receive timeout, close, and the drop-counter fallback. Not run on any
-  device yet; run it on each shipped ABI.
+  device yet; the TV capture run covers x86_64 only (see below), arm64-v8a and armeabi-v7a need their own run.
 - Not written yet (device procedure): a synthetic TS through `TsExtractor` to the renderer's presentation time
   (`VideoFrameMetadataListener`), which gates the SRT `latency_ms` method; the reader stall; libsrt discarding
   rather than growing when the player stops reading; the launch, decline and fallback behaviour.
@@ -243,7 +243,12 @@ after `settings put system font_scale 1.3`. Before each screencap the `uiautomat
 resource id with its exact text inside the 96,54–1824,1026 safe area, and the 1.3 sender line must be taller than at 1.0.
 The dump cannot show ellipsis or overlap; the image review covers those.
 
-The `android-tv-capture-<sha>` artifact (images, `provenance.json`, `smoke.log`) is uploaded only when every step and
+The capture also passes `--srt-log` and `--head` to `smoke`, which then runs `SrtMessagesInstrumentedTest` by itself after the
+2-test class (#834). It must report exactly five different passing tests of that class and a final `INSTRUMENTATION_CODE: -1`;
+a skipped test is a failure. Its output is kept in `srt-messages.log` either way, and `provenance.json` `srt_messages`
+records the tests, commit, installed app ABI and debug APK digests, read back from that log. A plain `smoke` does not run it.
+
+The `android-tv-capture-<sha>` artifact (images, `provenance.json`, `smoke.log`, `srt-messages.log`) is uploaded only when every step and
 attestation succeeded. A failed run uploads logs only. Neither holds an APK. The script owns and stops the adb server and
 emulator, so it refuses to run outside CI. The workflow accepts no SDK licence. The images are evidence only after they have
 been reviewed.
