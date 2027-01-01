@@ -52,6 +52,11 @@ class TsContinuityDetector {
         return (buf[p + 3].toInt() and 0xf0) == 0xe0 // video stream ids 0xE0..0xEF
     }
 
+    /** Packets are known to be missing here: the next counter says nothing about them. */
+    fun discontinuity() {
+        last = -1
+    }
+
     fun reset() {
         videoPid = -1
         last = -1
@@ -83,11 +88,7 @@ class TsContinuityDetector {
  * The held unit is bounded by [MAX_UNIT_BYTES]; an oversized unit is discarded through the next PES start so later
  * continuity loss cannot retract data that has already reached the extractor.
  */
-class TsIdrFilter(
-    /** Asked before a held unit is released: was anything lost since the last call that the continuity counter may hide? */
-    private val lostSinceLast: () -> Boolean = { false },
-    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
-) {
+class TsIdrFilter(private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L }) {
     private var lastRecoveryMs = Long.MIN_VALUE / 2
     private val detector = TsContinuityDetector()
     private var dropping = false
@@ -116,6 +117,17 @@ class TsIdrFilter(
         if (detector.videoPid < 0 || dropping || nowMs() - lastRecoveryMs < MERGE_MS) return false
         beginDropping()
         return true
+    }
+
+    /**
+     * At least one whole message is missing between the last [process] call and the next. The held unit may lack its
+     * end, so it is never released; a unit that starts after this point is judged on its own.
+     */
+    fun messageLost() {
+        partialLength = 0
+        if (detector.videoPid < 0) return // nothing to damage yet
+        detector.discontinuity()
+        if (dropping) clearPending() else beginDropping()
     }
 
     private fun beginDropping() {
@@ -167,16 +179,13 @@ class TsIdrFilter(
     }
 
     private fun packet(buf: ByteArray, i: Int, out: java.io.ByteArrayOutputStream) {
-        val videoKnown = detector.videoPid >= 0
-        var gap = detector.packet(buf, i)
+        val gap = detector.packet(buf, i)
         val pid = TsContinuityDetector.pidOf(buf, i)
         if (pid != detector.videoPid) {
             out.write(buf, i, TsContinuityDetector.PACKET)
             return
         }
         val pusi = (buf[i + 1].toInt() and 0x40) != 0
-        // The 4-bit counter shows no gap after 16 lost packets. Losses before the first unit have nothing to damage.
-        if (pusi && lostSinceLast() && videoKnown) gap = true
         if (gap) {
             // The unit in progress lost data: it is never released. Recovery starts (or restarts inside a candidate).
             if (!dropping) {
