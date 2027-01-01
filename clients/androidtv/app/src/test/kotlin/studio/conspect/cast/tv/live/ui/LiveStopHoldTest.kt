@@ -30,7 +30,7 @@ import java.util.concurrent.TimeUnit
 @Config(sdk = [35])
 @LooperMode(LooperMode.Mode.PAUSED)
 class LiveStopHoldTest {
-    @Test fun statusPublishPreservesHoldButPauseAndReplacementPreventAStop() {
+    @Test fun statusAndSiblingChangesPreserveHoldButPauseAndReplacementPreventAStop() {
         val serviceLife = Robolectric.buildService(LiveService::class.java).create()
         val screenIntent = Intent(RuntimeEnvironment.getApplication(), LiveActivity::class.java)
             .putExtra(LiveActivity.EXTRA_INTERRUPTED, true) // Never open the pre-live camera in this test.
@@ -81,9 +81,21 @@ class LiveStopHoldTest {
             assertNotSame(stop, current)
             press(current)
             main.idleFor(500, TimeUnit.MILLISECONDS)
+            // The mic changes during the hold. Both the existing stop action and the new mic action must work.
+            val root = activity.findViewById<ViewGroup>(android.R.id.content)
+            val mic = checkNotNull(findMic(root))
+            state.on(LiveEvent.ToggleMute)
             observer(state)
+            assertTrue(state.muted)
+            val mutedMic = checkNotNull(findMic(root))
+            assertNotSame(mic, mutedMic)
+            mic.performClick() // A stale callback from the replaced cell cannot toggle the microphone.
+            assertTrue(state.muted)
+            assertTrue(mutedMic.performClick())
+            assertFalse(state.muted)
             assertSame(current, findStop(activity.findViewById(android.R.id.content)))
-            main.idleFor(HoldButton.HOLD_MS, TimeUnit.MILLISECONDS)
+            assertTrue(current.isAttachedToWindow)
+            main.idleFor(HoldButton.HOLD_MS - 500 + 100, TimeUnit.MILLISECONDS)
             assertFalse(state.mode is LiveMode.Running)
             assertNotSame(current, findStop(activity.findViewById(android.R.id.content)))
         } finally {
@@ -97,6 +109,12 @@ class LiveStopHoldTest {
         val now = SystemClock.uptimeMillis()
         val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, 1f, 1f, 0)
         try { assertTrue(button.dispatchTouchEvent(down)) } finally { down.recycle() }
+    }
+
+    private fun findMic(view: View): View? = when {
+        view.contentDescription?.toString() in setOf("Mic on", "Mic muted") -> view
+        view is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { findMic(view.getChildAt(it)) }
+        else -> null
     }
 
     private fun findStop(view: View): HoldButton? = when (view) {

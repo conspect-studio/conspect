@@ -296,7 +296,7 @@ class LiveActivity : Activity() {
     }
 
     override fun onPause() {
-        shownControls.forEach { (_, control) -> (control as? HoldButton)?.cancelHold() }
+        shownCells.values.forEach { (it.control as? HoldButton)?.cancelHold() }
         stopConfirmation?.dismiss()
         stopConfirmation = null
         if (layoutFixture != null) { super.onPause(); return }
@@ -823,14 +823,28 @@ class LiveActivity : Activity() {
             else resources.configuration.screenHeightDp - 140
         val controls = Controls(buttons, broadcastTarget(), side, widthDp, heightDp, density, resources.configuration.fontScale)
         // A status-only update must not detach the control midway through a hold.
-        if (renderedControls == controls) return
-        if (renderedControls?.target != controls.target) {
+        val previous = renderedControls
+        if (previous == controls) return
+        if (previous?.target != controls.target) {
             stopConfirmation?.dismiss()
             stopConfirmation = null
         }
         renderedControls = controls
-        slots.removeAllViews()
-        shownControls.clear(); shownLabels.clear()
+        // A sibling can change (e.g. Mic stopped) while Stop owns a touch or key. Replace only
+        // changed cells in the existing rows; even a brief detach cancels the hold.
+        val reuseRows = previous != null && previous.buttons.size == buttons.size && previous.copy(buttons = buttons) == controls
+        if (!reuseRows) {
+            slots.removeAllViews()
+            shownCells.clear()
+        }
+        fun put(parent: LinearLayout, i: Int, params: LinearLayout.LayoutParams, make: () -> View) {
+            if (reuseRows) {
+                if (previous?.buttons?.get(i) == buttons[i]) return
+                val position = parent.indexOfChild(shownCells.getValue(i).cell)
+                parent.removeViewAt(position)
+                parent.addView(make(), position, params)
+            } else parent.addView(make(), params)
+        }
         if (side) {
             // One label line at the person's font (13 sp label): its real line height from the paint, in dp.
             val lineDp = run {
@@ -844,21 +858,28 @@ class LiveActivity : Activity() {
             val two = plan.cols > 1
             val labelHpx = if (two) dp(plan.labelHdp).toFloat() else Float.MAX_VALUE
             val sizes = LiveLayout.SlotSizes(plan.boxDp, plan.boxDp)
-            for (row in LiveLayout.sideRows(buttons.size, plan.cols)) {
-                val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-                for (i in row) line.addView(slot(controls, buttons[i], sizes, plan.cellWdp, beside = !two,
-                    labelLines = if (two) 2 else 3, labelHpx = labelHpx), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+            for ((index, row) in LiveLayout.sideRows(buttons.size, plan.cols).withIndex()) {
+                val line = if (reuseRows) slots.getChildAt(index) as LinearLayout else
+                    LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                for (i in row) put(line, i, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f)) {
+                    slot(controls, i, sizes, plan.cellWdp, beside = !two,
+                        labelLines = if (two) 2 else 3, labelHpx = labelHpx)
+                }
+                if (reuseRows) continue
                 if (row.size < plan.cols) line.addView(View(this), LinearLayout.LayoutParams(0, 1, (plan.cols - row.size).toFloat()))
                 slots.addView(line, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             }
         } else {
             val sizes = LiveLayout.slotSizes(widthDp, side)
-            for (b in buttons) slots.addView(slot(controls, b, sizes, widthDp), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            for (i in buttons.indices) put(slots, i, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)) {
+                slot(controls, i, sizes, widthDp)
+            }
         }
     }
 
-    private val shownControls = mutableListOf<Pair<String, View>>()
-    private val shownLabels = mutableListOf<Pair<String, android.widget.TextView>>()
+    // Landscape can lay out indices 0, 2, 1 in that order. Key by model index, not insertion order.
+    private data class ShownCell(val cell: View, val label: String, val control: View, val caption: TextView)
+    private val shownCells = mutableMapOf<Int, ShownCell>()
     private var lastControls: String? = null
 
     /**
@@ -884,20 +905,19 @@ class LiveActivity : Activity() {
                     ",front=${previewFront()}"
             }
         }
-        for ((label, v) in shownControls) {
+        for ((_, label, v, tv) in shownCells.values) {
             if (!v.isAttachedToWindow || v.width == 0) { parts += "$label=none"; continue }
             v.getLocationOnScreen(at)
-            val tv = shownLabels.firstOrNull { it.first == label }?.second
             // Cut off: the text needs more height than its view has, is ellipsized, or the view runs past its cell.
-            val lay = tv?.layout
-            val clipped = tv != null && lay != null && (lay.height + tv.paddingTop + tv.paddingBottom > tv.height + 1 ||
+            val lay = tv.layout
+            val clipped = lay != null && (lay.height + tv.paddingTop + tv.paddingBottom > tv.height + 1 ||
                 (0 until lay.lineCount).any { lay.getEllipsisCount(it) > 0 } ||
                 tv.bottom > ((tv.parent as? View)?.height ?: Int.MAX_VALUE) + 1)
             // The label's effective size in dp, and whether its short form is shown (lead: a floor, checked in CI).
-            val sizeDp = tv?.let { "%.1f".format(java.util.Locale.ROOT, it.textSize / resources.displayMetrics.density) }
-            val short = tv != null && tv.text.toString() != label
+            val sizeDp = "%.1f".format(java.util.Locale.ROOT, tv.textSize / resources.displayMetrics.density)
+            val short = tv.text.toString() != label
             parts += "$label=[${at[0]},${at[1]}][${at[0] + v.width},${at[1] + v.height}]" + (if (clipped) "clipped" else "") +
-                (sizeDp?.let { ",dp=$it" } ?: "") + (if (short) ",short" else "")
+                ",dp=$sizeDp" + (if (short) ",short" else "")
         }
         val line = parts.joinToString("|")
         if (line == lastControls) return
@@ -944,17 +964,19 @@ class LiveActivity : Activity() {
      * label), pressed (a ripple-like fill), amber (muted / in call).
      */
     /** [beside]: the label stands beside the control (one landscape column); otherwise under it. */
-    private fun slot(controls: Controls, b: studio.conspect.cast.tv.live.ui.Button, sizes: LiveLayout.SlotSizes, slotDp: Int, beside: Boolean = side,
+    private fun slot(controls: Controls, index: Int, sizes: LiveLayout.SlotSizes, slotDp: Int, beside: Boolean = side,
                      labelLines: Int = 3, labelHpx: Float = Float.MAX_VALUE): View {
+        val b = controls.buttons[index]
         val cell = LinearLayout(this).apply {
             orientation = if (beside) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             gravity = if (beside) Gravity.CENTER_VERTICAL else Gravity.CENTER_HORIZONTAL
         }
+        fun current() = shownCells[index]?.cell === cell && cell.isAttachedToWindow
         val size = dp(if (b.primary) sizes.primary else sizes.control)
         val ink = when { !b.enabled -> DIM; b.amber -> AMBER; else -> WHITE }
         val control: View = if (b.hold) HoldButton(this, if (b.slot == Slot.STOP_LIVE) RED else WHITE,
-            onHeld = { if (renderedControls === controls) held(b.slot, controls.target) },
-            onAccessibleClick = { if (renderedControls === controls) confirm(b.slot, controls.target) }).apply {
+            onHeld = { if (current()) held(b.slot, controls.target) },
+            onAccessibleClick = { if (current()) confirm(b.slot, controls.target) }).apply {
             glyph = if (b.slot == Slot.STOP_ISO) HoldButton.Glyph.STOP_ISO else HoldButton.Glyph.STOP_LIVE
             contentDescription = b.label
         } else LinearLayout(this).apply {
@@ -978,7 +1000,7 @@ class LiveActivity : Activity() {
                 LinearLayout.LayoutParams(dp(if (b.primary) 30 else 26), dp(if (b.primary) 30 else 26)))
             if (b.icon == Icon.SPINNER) (getChildAt(0)).animate().rotationBy(360f * 1000).setDuration(1_000L * 1000)
                 .setInterpolator(android.view.animation.LinearInterpolator()).start()
-            setOnClickListener { if (renderedControls === controls) tap(b.slot) }
+            setOnClickListener { if (current()) tap(b.slot) }
         }
         // Equal cells: each control centred in a box as tall as the largest one, so tops and labels line up.
         val box = FrameLayout(this)
@@ -987,7 +1009,6 @@ class LiveActivity : Activity() {
         cell.addView(box, if (beside) LinearLayout.LayoutParams(boxSide, boxSide).apply { marginStart = dp(2) } else LinearLayout.LayoutParams(MATCH_PARENT, boxSide))
         // Keep labels outside every fixed-size control, including Go live.
         // The label wraps between words only (lead: "Rec/ord/ISO" at font scale 2.0): shrunk until each word fits.
-        shownControls += b.label to control
         cell.addView(label(13f, ink, true).apply {
             text = b.label; gravity = if (beside) Gravity.START or Gravity.CENTER_VERTICAL else Gravity.CENTER
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -1008,7 +1029,7 @@ class LiveActivity : Activity() {
             if (labelHpx != Float.MAX_VALUE) includeFontPadding = false
             setTextSize(TypedValue.COMPLEX_UNIT_PX, px)
             maxLines = labelLines
-            shownLabels += b.label to this
+            shownCells[index] = ShownCell(cell, b.label, control, this)
             if (!beside) setPadding(dp(3), 0, dp(3), 0)
         }, (if (beside) LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(8) }
             else LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)).apply {
