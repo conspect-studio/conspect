@@ -179,6 +179,7 @@ internal class MoqPublisher(
         val videoOut: MoqMediaProducer?, val audioOut: MoqMediaProducer?, val audio: Boolean, val asc: ByteArray?,
     ) {
         var hedge: Hedge? = null // under lock
+        @Volatile var peerStalled = false // Only this leg's acknowledgement watcher writes it.
         // A write can fail as soon as this leg is visible. close() must see every job even before start().
         val jobs = listOfNotNull(
             scope.launch(start = CoroutineStart.LAZY) { watchClosed(this@Leg) },
@@ -297,7 +298,7 @@ internal class MoqPublisher(
         val snapshot = synchronized(lock) {
             val s = machine.state
             val st = status
-            val stalled = peerStalled
+            val stalled = leg?.peerStalled == true
             PublishView(++viewSequence, s, s is LegState.Live && st?.receiving == true && !stalled,
                 st?.video == true, st?.audio == true, st?.tally ?: "unknown", lastQuality, rttMs, stalled, otherDevice)
         }
@@ -402,7 +403,6 @@ internal class MoqPublisher(
             if (replacing != null) {
                 // The old leg's units written during the stall were never acknowledged.
                 settlePending(confirmed = false)
-                peerStalled = false
                 stallSwitches++
                 replacing.close()
                 mark("switched")
@@ -426,7 +426,6 @@ internal class MoqPublisher(
     }
 
     /** The screen's truth: the live leg is kept, but nothing came back for [AckWatch.SILENT_MS]. */
-    @Volatile private var peerStalled = false
     /** Stalls seen, stalls that recovered on the same connection, and switches to a new leg after a long stall. */
     @Volatile var stalls = 0L
         private set
@@ -468,7 +467,7 @@ internal class MoqPublisher(
             val before = w.unprovenSteps
             val verdict = w.sample(st.packetsSent?.toLong(), st.packetsReceived?.toLong(), now, rttUs = st.rttUs?.toLong())
             unprovenSteps += w.unprovenSteps - before
-            when (StallPolicy.on(verdict, peerSilent, peerStalled)) {
+            when (StallPolicy.on(verdict, peerSilent, l.peerStalled)) {
                 StallPolicy.Action.NONE -> {}
                 // Lead (run 51949868154, path-dead-2 missed): the steps are marked at every silence window, not only at
                 // a stall, so a missed cut shows what the watch saw.
@@ -476,14 +475,14 @@ internal class MoqPublisher(
                 StallPolicy.Action.RECOVER -> {
                     settlePending(confirmed = true)
                     dropWarmLease(l)
-                    peerStalled = false; stalledAt = -1; stallsRecovered++; mark("stall-recovered"); view()
+                    l.peerStalled = false; stalledAt = -1; stallsRecovered++; mark("stall-recovered"); view()
                 }
                 StallPolicy.Action.HOLD_UNCONFIRMED -> { peerSilent = true; mark("silent") }
                 StallPolicy.Action.STALL -> {
-                    peerStalled = true; stalledAt = now; stalls++; mark("stalled"); mark("ack-steps:${w.recent.joinToString(";")}"); view(); warmLease(l)
+                    l.peerStalled = true; stalledAt = now; stalls++; mark("stalled"); mark("ack-steps:${w.recent.joinToString(";")}"); view(); warmLease(l)
                 }
             }
-            if (peerStalled && stalledAt >= 0 && StallPolicy.switchNow(now - stalledAt + AckWatch.SILENT_MS, offline)) {
+            if (l.peerStalled && stalledAt >= 0 && StallPolicy.switchNow(now - stalledAt + AckWatch.SILENT_MS, offline)) {
                 mark("stall-switch")
                 return switchLeg(l)
             }
