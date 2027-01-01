@@ -1,6 +1,8 @@
 """Replay the moq-probe verdicts over a saved run's artifacts (lead, #1070: script errors show in seconds, not after a
 50-minute emulator run). Usage: replay_moq_artifacts.py <artifact dir> [<run log>]. The run log (gh run view --log)
-supplies the event times; without it the events are taken from bg_events() and the receiver rows are skipped."""
+supplies the events; without it there are none and the receiver rows are skipped. The stored command timings
+(started_ms, applied_ms) come from the log's results line or the evidence artifact's provenance.json; an event with
+neither is timed from when its log line was printed, after its commands returned."""
 import json
 import re
 import sys
@@ -24,6 +26,16 @@ def events_from_log(text: str) -> list[dict]:
     return out
 
 
+def stored_timings(art: Path, log_text: str) -> dict[str, dict]:
+    """Command timings the run stored, by event label. A failed run may have stored none."""
+    records = []
+    for m in re.finditer(r'Z results: (\{[^\r\n]*\})', log_text):
+        records += (json.loads(m.group(1)).get('background') or {}).get('events', [])
+    for p in art.rglob('provenance.json'):
+        records += json.loads(p.read_text()).get('background_network_commands', [])
+    return {r['event']: {k: r[k] for k in ('started_ms', 'applied_ms') if k in r} for r in records}
+
+
 def replay(art: Path, log: Path | None) -> dict:
     found = {p.name: p for p in art.rglob('*.log')}
     result = {}
@@ -40,7 +52,9 @@ def replay(art: Path, log: Path | None) -> dict:
         out = bg.read_text()
         result['bg_verdict'] = mp.bg_verdict(out, mp.bg_events(), mp.NET_LOSS_S)
         recv = found.get('receiver.log')
-        done = events_from_log(log.read_text()) if log is not None else []
+        log_text = log.read_text() if log is not None else ''
+        stored = stored_timings(art, log_text)
+        done = [{**event, **stored.get(event['event'], {})} for event in events_from_log(log_text)]
         result['state_change'] = mp.state_changes(out, done)
         result['path_cuts'] = mp.path_cuts(out, done)
         result['unproven_outside_cuts'] = mp.unproven_outside_cuts(out, done)
