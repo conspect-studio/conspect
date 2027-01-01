@@ -353,8 +353,14 @@ internal class LiveRig(
             isoOpenFailed = { why -> onIsoStartFailed?.invoke(why) }
             isoThen = { if (running && isoWantedIntent != null) startVideo() }
             startIso(intent.mic && audio != null)
+        } else {
+            if (intent.iso) {
+                val reason = if (video == null) "No camera available for ISO recording" else "ISO recorder unavailable"
+                isoProblem = reason
+                onIsoStartFailed?.invoke(reason)
+            }
+            if (wantVideo) startVideo()
         }
-        else if (wantVideo) startVideo()
         if (wantAudio) startAudio()
         if (intent.returnOn) startReturn()
     }.let {}
