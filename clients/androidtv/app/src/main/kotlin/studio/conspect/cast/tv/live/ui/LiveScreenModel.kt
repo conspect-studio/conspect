@@ -60,6 +60,7 @@ internal data class ScreenFacts(
     val personHold: studio.conspect.cast.tv.live.session.PersonReason? = null,
     /** Another device holds the source; this one keeps trying. */
     val otherDevice: Boolean = false,
+    val signInNeeded: Boolean = false,
     /** The device's cameras: with one, no Switch is offered (lead, #1070). */
     val cameraCount: Int = 2,
     val micAvailable: Boolean = true,
@@ -162,7 +163,9 @@ internal object LiveScreenModel {
             else -> null
         }
         val micOnAir = f.micWanted && micPill == null
-        val chip = when (f.phase) {
+        val chip = if (f.signInNeeded && f.phase != LivePhase.IDLE) {
+            Chip("Sign in to resume live", ChipStyle.WARNING, micPill, Icon.WARNING)
+        } else when (f.phase) {
             LivePhase.IDLE -> Chip("Not live · nothing sent", ChipStyle.OUTLINED, icon = Icon.MINUS_CIRCLE)
             LivePhase.CONNECTING -> Chip("Connecting…", ChipStyle.OUTLINED, icon = Icon.SPINNER)
             LivePhase.NOT_SENDING -> Chip("Not sending · still trying", ChipStyle.WARNING, micPill, Icon.WARNING)

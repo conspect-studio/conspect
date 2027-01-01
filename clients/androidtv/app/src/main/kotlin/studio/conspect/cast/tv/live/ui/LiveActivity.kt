@@ -650,6 +650,9 @@ class LiveActivity : Activity() {
             overloaded = r != null && service?.encoderOverloaded == true,
             batteryWarning = if (r != null) service?.batteryWarning else null,
             personHold = if (r != null) rig?.personHold else null,
+            signInNeeded = r?.live == true && rig?.let {
+                it.sessionLost && studio.conspect.cast.tv.live.session.Notice.SignInNeeded in it.notices
+            } == true,
             otherDevice = r != null && rig?.otherDevice == true, cameraCount = cameras.size,
             switching = r != null && rig?.switching == true, switchNotice = if (r != null) rig?.switchNotice else null,
             lowLight = if (r != null) rig?.lowLight else null,

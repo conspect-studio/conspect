@@ -14,6 +14,15 @@ class LiveScreenModelTest {
 
     private fun slot(s: Screen, slot: Slot) = s.buttons.single { it.slot == slot }
 
+    @Test fun heldLiveShowsSignInUntilTheRequirementClears() {
+        val held = idle.copy(phase = LivePhase.NOT_SENDING, signInNeeded = true)
+        val screen = LiveScreenModel.screen(held)
+        assertEquals("Sign in to resume live", screen.chip.text)
+        assertTrue(slot(screen, Slot.STOP_LIVE).enabled)
+        assertEquals("Not sending · still trying", LiveScreenModel.screen(held.copy(signInNeeded = false)).chip.text)
+        assertEquals("Not live · nothing sent", LiveScreenModel.screen(idle.copy(signInNeeded = true)).chip.text)
+    }
+
     @Test fun singleTrackSourcesOnlyOfferTheirGrantedControls() {
         val mic = LiveScreenModel.screen(idle.copy(camera = false))
         assertTrue(slot(mic, Slot.GO_LIVE).enabled)
