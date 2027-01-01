@@ -51,6 +51,7 @@ class LiveService : Service() {
         const val EXTRA_INTENT = "live_intent"
 
         internal fun intentFile(context: Context) = File(context.noBackupFilesDir, "live-intent.json")
+        internal fun stopPromptFile(context: Context) = File(context.noBackupFilesDir, "live-stop-prompt")
         internal fun outcomeFile(context: Context) = File(context.noBackupFilesDir, "live-outcome.txt")
         private const val HEARTBEAT_MS = 60_000L
         private const val MONITOR_MS = 1_000L
@@ -159,7 +160,12 @@ class LiveService : Service() {
     inner class Local : Binder() { val service: LiveService get() = this@LiveService }
 
     private val main = Handler(Looper.getMainLooper())
-    private val expireStopPrompt = Runnable { apply(controller.on(LiveEvent.StopCancel)) }
+    private var stopPrompt: StopPrompt? = null
+    private lateinit var stopPromptStore: StopPromptStore
+    private val expireStopPrompt = Runnable {
+        clearStopPrompt()
+        apply(controller.on(LiveEvent.StopCancel))
+    }
     private val controller = LiveController()
     private var latestStartId: Int? = null
     private val pendingSaves = IsoSaveLeases({ main.removeCallbacks(it) }, { controller.mode is LiveMode.Running }) {
@@ -256,6 +262,7 @@ class LiveService : Service() {
         super.onCreate()
         getSystemService(android.hardware.display.DisplayManager::class.java)?.registerDisplayListener(displays, main)
         store = LiveIntentStore(intentFile(this))
+        stopPromptStore = StopPromptStore(stopPromptFile(this))
         LiveNotifications.channels(this)
     }
 
@@ -299,32 +306,61 @@ class LiveService : Service() {
                 apply(controller.on(LiveEvent.OpenInterruptedPreview))
             }
             ACTION_TOGGLE_MUTE -> apply(controller.on(LiveEvent.ToggleMute))
-            ACTION_STOP_ASK -> {
-                main.removeCallbacks(expireStopPrompt)
-                apply(controller.on(LiveEvent.StopAsk))
-                main.postDelayed(expireStopPrompt, 5_000)
-            }
-            ACTION_STOP_CANCEL -> {
-                main.removeCallbacks(expireStopPrompt)
-                apply(controller.on(LiveEvent.StopCancel))
-            }
-            ACTION_STOP_CONFIRMED -> {
-                main.removeCallbacks(expireStopPrompt)
-                // A confirmed stop that reaches a fresh process (the live one died; only the persisted intent is left)
-                // ends that broadcast, as the person asked, instead of doing nothing and leaving the intent behind
-                // for a later start to misread (run 51890651300).
-                if (controller.mode == LiveMode.Idle) readLiveIntent("stop tap")?.let { kept ->
-                    controller.on(LiveEvent.Restored(kept, ExitKind.OTHER))
-                    startedWallMs = kept.startedAtMs; everSent = kept.sent
-                }
-                apply(controller.on(LiveEvent.StopLiveConfirmed))
-            }
+            ACTION_STOP_ASK -> askStop(intent)
+            ACTION_STOP_CANCEL, ACTION_STOP_CONFIRMED -> receiveStopAnswer(intent)
             ACTION_STOP_ISO -> stopIso()
             ACTION_DISMISSED -> apply(controller.on(LiveEvent.NotificationDismissed))
         }
         if (controller.mode !is LiveMode.Running) stopSelfIfIdle()
         // Sticky while live: after a kill the system restarts us with a null intent (handled above).
         return if (controller.mode is LiveMode.Running) START_STICKY else START_NOT_STICKY
+    }
+
+    private fun askStop(delivery: Intent) {
+        val running = controller.mode as? LiveMode.Running ?: return
+        if (!running.live || delivery.data != LiveNotifications.stopAskIntent(this, running.intent.startedAtMs).data) return
+        clearStopPrompt()
+        val prompt = StopPrompt.create(running.intent.startedAtMs, SystemClock.elapsedRealtime())
+        stopPrompt = prompt
+        // A failed disk write still allows an in-process confirmation, never a fresh-process one.
+        persistLive("stop prompt") { stopPromptStore.save(prompt) }
+        apply(controller.on(LiveEvent.StopAsk))
+        main.postDelayed(expireStopPrompt, StopPrompt.WINDOW_MS)
+    }
+
+    private fun clearStopPrompt() {
+        main.removeCallbacks(expireStopPrompt)
+        stopPrompt = null
+        persistLive("stop prompt clear") { stopPromptStore.clear() }
+    }
+
+    private fun receiveStopAnswer(delivery: Intent) {
+        val confirm = delivery.action == ACTION_STOP_CONFIRMED
+        val token = delivery.data?.takeIf { it.scheme == "conspect-live-stop" }?.schemeSpecificPart ?: return
+        when (val mode = controller.mode) {
+            is LiveMode.Running -> {
+                val prompt = stopPrompt ?: return
+                if (!mode.live || !controller.confirmingStop || prompt.token != token ||
+                    prompt.startedAtMs != mode.intent.startedAtMs) return
+                val allowed = prompt.accepts(mode.intent.startedAtMs, token, SystemClock.elapsedRealtime())
+                clearStopPrompt()
+                apply(controller.on(if (confirm && allowed) LiveEvent.StopLiveConfirmed else LiveEvent.StopCancel))
+            }
+            LiveMode.Idle -> {
+                val prompt = runCatching { stopPromptStore.load() }.getOrNull() ?: return
+                if (!prompt.accepts(prompt.startedAtMs, token, SystemClock.elapsedRealtime())) return
+                if (!confirm) { clearStopPrompt(); return }
+                // A just-confirmed tap may reach a fresh process after the watchdog announced interruption.
+                // Never restore or stop whatever other broadcast happens to be persisted by delivery time.
+                val kept = readLiveIntent("stop tap") ?: return
+                if (!kept.sending || !prompt.accepts(kept.startedAtMs, token, SystemClock.elapsedRealtime())) return
+                clearStopPrompt()
+                controller.on(LiveEvent.Restored(kept, ExitKind.OTHER))
+                startedWallMs = kept.startedAtMs; everSent = kept.sent
+                apply(controller.on(LiveEvent.StopLiveConfirmed))
+            }
+            else -> Unit
+        }
     }
 
     /** Recents swipe: nothing stops (stopWithTask=false in the manifest). */
@@ -348,6 +384,7 @@ class LiveService : Service() {
 
     override fun onDestroy() {
         main.removeCallbacks(expireStopPrompt)
+        main.removeCallbacks(expireStopPrompt)
         pendingSaves.destroy()
         if (activeRig === rig) { activeRig = null; activeBroadcast = false }
         else if (rig == null && activeRig == null) activeBroadcast = false
@@ -366,7 +403,6 @@ class LiveService : Service() {
 
     /** In-app hold-to-stop (live only) and Stop all. */
     internal fun stopLive() {
-        main.removeCallbacks(expireStopPrompt)
         apply(controller.on(LiveEvent.StopLiveConfirmed))
     }
     internal fun stopIso() = apply(controller.on(LiveEvent.StopIso))
@@ -467,7 +503,7 @@ class LiveService : Service() {
             notSendingS = offScreen.notSendingS(now), qualityLowered = lastStep != DeviceStep.FULL,
             isoUnavailable = liveRig?.isoRecording != true, isoNoPicture = liveRig?.isoStall == IsoStall.CAMERA)
         val since = System.currentTimeMillis() - (r?.let { now - it.sinceMs } ?: 0)
-        return LiveSummary(facts, live, i.destination, controller.confirmingStop, since)
+        return LiveSummary(facts, live, i.destination, stopPrompt.takeIf { controller.confirmingStop }, since, i.startedAtMs)
     }
 
     /** An activity showing the broadcast came on screen or left it (binding alone is not "on screen"). */
@@ -533,6 +569,8 @@ class LiveService : Service() {
     }
 
     private fun apply(effects: List<LiveEffect>) {
+        // Other stop paths (in-app controls, shutdown, ISO stop) may retire the prompt too.
+        if (stopPrompt != null && !controller.confirmingStop) clearStopPrompt()
         for (fx in effects) when (fx) {
             is LiveEffect.Persist -> {
                 persistLive("intent") { store.save(stampIntent(fx.intent)) }
@@ -545,6 +583,7 @@ class LiveService : Service() {
                 watch(false)
             }
             is LiveEffect.StartMedia -> {
+                clearStopPrompt()
                 everSent = false; startedWallMs = fx.intent.startedAtMs
                 activeIntent = fx.intent
                 activeBroadcast = true

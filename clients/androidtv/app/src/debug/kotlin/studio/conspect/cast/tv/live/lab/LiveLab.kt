@@ -175,7 +175,14 @@ class LiveLabActivity : Activity() {
             }
             "status" -> Log.i(TAG, "op=status intent=${if (LiveIntentStore(LiveService.intentFile(this)).load() != null) "present" else "absent"}")
             "stop" -> {
-                startService(Intent(this, LiveService::class.java).setAction(LiveService.ACTION_STOP_CONFIRMED))
+                // Explicit lab teardown uses the same direct stop as the in-app hold, not a bare notification tap.
+                val connection = object : android.content.ServiceConnection {
+                    override fun onServiceConnected(name: android.content.ComponentName, binder: android.os.IBinder) {
+                        try { (binder as LiveService.Local).service.stopLive() } finally { unbindService(this) }
+                    }
+                    override fun onServiceDisconnected(name: android.content.ComponentName) = Unit
+                }
+                bindService(Intent(this, LiveService::class.java), connection, BIND_AUTO_CREATE)
                 Log.i(TAG, "op=stop")
             }
         }

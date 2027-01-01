@@ -166,9 +166,25 @@ class LiveServiceBackgroundTest {
             return
         }
         // The user's stop, at the end of the scripted run only.
-        ctx.startService(Intent(ctx, LiveService::class.java).setAction(LiveService.ACTION_STOP_CONFIRMED))
+        confirmNotificationStop(ctx)
         Thread.sleep(1_500)
         LiveService.rigFactory = null
+    }
+
+    private fun confirmNotificationStop(ctx: android.content.Context) {
+        val nm = ctx.getSystemService(android.app.NotificationManager::class.java)!!
+        fun press(label: Int) {
+            val until = SystemClock.elapsedRealtime() + 3_000
+            do {
+                val action = nm.activeNotifications.asSequence().flatMap { it.notification.actions.orEmpty().asSequence() }
+                    .firstOrNull { it.title.toString() == ctx.getString(label) }
+                if (action != null) { action.actionIntent.send(); return }
+                Thread.sleep(50)
+            } while (SystemClock.elapsedRealtime() < until)
+            error("Missing notification action: ${ctx.getString(label)}")
+        }
+        press(studio.conspect.cast.tv.R.string.live_stop)
+        press(studio.conspect.cast.tv.R.string.live_stop_confirm)
     }
 
     /** Fresh probe tickets the host forwards into the app's files (as MoqProbeInstrumentedTest.RefillLeases). */
@@ -250,7 +266,7 @@ class LiveServiceBackgroundTest {
         // Stop the ISO first (the file is closed and published), then live.
         ctx.startService(Intent(ctx, LiveService::class.java).setAction(LiveService.ACTION_STOP_ISO))
         Thread.sleep(5_000)
-        ctx.startService(Intent(ctx, LiveService::class.java).setAction(LiveService.ACTION_STOP_CONFIRMED))
+        confirmNotificationStop(ctx)
         Thread.sleep(1_500)
         LiveService.rigFactory = null
         // The take, for the host to pull (no_backup/iso-clips/<id>/<status>): the newest complete one.

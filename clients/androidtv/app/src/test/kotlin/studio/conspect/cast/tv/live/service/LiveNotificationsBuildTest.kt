@@ -52,7 +52,7 @@ class LiveNotificationsBuildTest {
 
     @Test fun everyAlertAndEveryOngoingStateBuildsWithItsStrings() {
         for (f in allFacts()) for (dest in listOf("Studio A", null)) {
-            val s = LiveSummary(f, live = true, destination = dest, confirmingStop = false, sinceWallMs = 0)
+            val s = LiveSummary(f, live = true, destination = dest, stopPrompt = null, sinceWallMs = 0, startedAtMs = 0)
             for (e in OffScreenEvent.entries) {
                 val n = LiveNotifications.event(ctx, e, s)
                 for (t in texts(n) + texts(n.publicVersion)) assertFalse("$e $f", t.isNullOrBlank())

@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import studio.conspect.cast.tv.R
 
@@ -151,6 +152,20 @@ internal object LiveNotifications {
         PendingIntent.getService(context, code, Intent(context, LiveService::class.java).setAction(action),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
+    // Intent extras do not participate in PendingIntent identity. In particular, do not update an
+    // old public/private action so it points at a newer confirmation.
+    internal fun stopAskIntent(context: Context, startedAtMs: Long): Intent =
+        Intent(context, LiveService::class.java).setAction(LiveService.ACTION_STOP_ASK)
+            .setData(Uri.parse("conspect-live-stop:$startedAtMs"))
+
+    internal fun stopPromptIntent(context: Context, action: String, prompt: StopPrompt): Intent =
+        Intent(context, LiveService::class.java).setAction(action)
+            .setData(Uri.parse("conspect-live-stop:${prompt.token}"))
+
+    private fun stopAction(context: Context, icon: Int, label: Int, intent: Intent): Notification.Action =
+        @Suppress("DEPRECATION") Notification.Action.Builder(icon, context.getString(label),
+            PendingIntent.getService(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)).build()
+
     private fun open(context: Context, resume: Boolean): PendingIntent {
         val i = Intent(context, studio.conspect.cast.tv.link.ShellActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -168,8 +183,8 @@ internal object LiveNotifications {
 
     private fun liveVersion(context: Context, s: LiveSummary, public: Boolean): Notification.Builder {
         val (titleKey, textKey) = NotificationModel.ongoingText(s.facts)
-        val title = if (s.confirmingStop) context.getString(R.string.live_stop_ask_title) else text(context, titleKey, public, s.destination)
-        val body = if (s.confirmingStop) context.getString(when {
+        val title = if (s.stopPrompt != null) context.getString(R.string.live_stop_ask_title) else text(context, titleKey, public, s.destination)
+        val body = if (s.stopPrompt != null) context.getString(when {
             !s.facts.iso -> R.string.live_stop_ask_text
             s.facts.isoUnavailable -> R.string.live_text_iso_unavailable
             else -> R.string.live_stop_ask_text_iso
@@ -186,13 +201,16 @@ internal object LiveNotifications {
             .setDeleteIntent(service(context, LiveService.ACTION_DISMISSED, 3))
             .setCategory(Notification.CATEGORY_SERVICE)
             .setVisibility(if (public) Notification.VISIBILITY_PUBLIC else Notification.VISIBILITY_PRIVATE)
-        if (s.confirmingStop) {
-            b.addAction(action(context, R.drawable.ic_stop_live, R.string.live_stop_confirm, LiveService.ACTION_STOP_CONFIRMED, 4))
-            b.addAction(action(context, R.drawable.ic_cast_inline, R.string.live_keep_sending, LiveService.ACTION_STOP_CANCEL, 5))
+        if (s.stopPrompt != null) {
+            b.addAction(stopAction(context, R.drawable.ic_stop_live, R.string.live_stop_confirm,
+                stopPromptIntent(context, LiveService.ACTION_STOP_CONFIRMED, s.stopPrompt)))
+            b.addAction(stopAction(context, R.drawable.ic_cast_inline, R.string.live_keep_sending,
+                stopPromptIntent(context, LiveService.ACTION_STOP_CANCEL, s.stopPrompt)))
         } else {
             if (s.facts.micWanted && s.live) b.addAction(action(context, R.drawable.ic_mic_mute,
                 if (s.facts.muted) R.string.live_unmute else R.string.live_mute, LiveService.ACTION_TOGGLE_MUTE, 1))
-            if (s.live) b.addAction(action(context, R.drawable.ic_stop_live, R.string.live_stop, LiveService.ACTION_STOP_ASK, 2))
+            if (s.live) b.addAction(stopAction(context, R.drawable.ic_stop_live, R.string.live_stop,
+                stopAskIntent(context, s.startedAtMs)))
             // The ISO's own stop, with its own glyph; never on the lock-screen version (a recording is not "live").
             if (s.facts.iso && !public) b.addAction(action(context, R.drawable.ic_stop_iso, R.string.live_stop_iso, LiveService.ACTION_STOP_ISO, 6))
         }
@@ -301,4 +319,4 @@ internal object LiveNotifications {
  * the private version. [live] is false once the user stopped live while the ISO records.
  */
 internal data class LiveSummary(val facts: OffScreenFacts, val live: Boolean, val destination: String?,
-    val confirmingStop: Boolean, val sinceWallMs: Long)
+    val stopPrompt: StopPrompt?, val sinceWallMs: Long, val startedAtMs: Long)
