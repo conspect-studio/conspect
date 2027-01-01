@@ -512,7 +512,7 @@ class LiveScreensTest(unittest.TestCase):
 
     def test_required_captures_fail_when_missing_or_without_a_file(self):
         required = ('live-preview', 'live-camera-off', 'live-connecting', 'live-after-failed-start', 'live-sending',
-                    'live-sending-muted', 'live-reconnecting', 'live-landscape', 'live-tablet', 'live-font-2',
+                    'live-sending-muted', 'live-reconnecting', 'live-landscape', 'live-switched', 'live-tablet', 'live-font-2',
                     'live-tablet-landscape', 'live-font-2-landscape', 'live-interrupted', 'live-recording-sending')
         good = {name: dict(state='OK', file=f'screens/{name}.png') for name in required}
         self.assertEqual([], mp.screens_failed(good))
@@ -1147,7 +1147,17 @@ class OpenEveryScreenTest(unittest.TestCase):
 
 class IsoKillVerdictTest(unittest.TestCase):
     """#1070 (lead): a SIGKILL mid-take loses seconds of the ISO, never the take."""
-    good = dict(gaps_over_100ms=0, regressions=0, repeats=0, video_packet_order_violations=0, picture_span_us_floor=24_000_000)
+    good = dict(gaps_over_100ms=0, regressions=0, repeats=0, video_packet_order_violations=0, picture_span_us_floor=24_000_000,
+                audio_coverage_ok=True)
+
+    def test_recovery_requires_positive_audio_coverage_evidence(self):
+        for value in (False, None, 1):
+            with self.subTest(value=value):
+                self.assertIn('ISO audio coverage not confirmed', mp.iso_kill_verdict(
+                    [dict(status='RECOVERED')], dict(self.good, audio_coverage_ok=value), 25))
+        missing = self.good.copy()
+        del missing['audio_coverage_ok']
+        self.assertIn('ISO audio coverage not confirmed', mp.iso_kill_verdict([dict(status='RECOVERED')], missing, 25))
 
     def test_a_recovered_take_within_two_seconds_passes(self):
         self.assertEqual([], mp.iso_kill_verdict([dict(status='RECOVERED')], self.good, 25.5))

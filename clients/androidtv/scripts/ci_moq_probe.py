@@ -2043,6 +2043,8 @@ def iso_kill_verdict(recovered: list[dict], iso: dict | None, recorded_s: float)
         for k in ('gaps_over_100ms', 'regressions', 'repeats', 'video_packet_order_violations'):
             if iso.get(k):
                 bad.append(f'ISO {k}={iso[k]}')
+        if iso.get('audio_coverage_ok') is not True:
+            bad.append('ISO audio coverage not confirmed')
         bad += iso_sound_holes(iso)
         span = (iso.get('picture_span_us_floor') or 0) / 1e6
         if recorded_s - span > ISO_KILL_MAX_LOSS_S:
@@ -3116,7 +3118,7 @@ def screens_failed(shots: dict) -> list[str]:
     bad = [f"{n}: {'; '.join(v.get('why') or [])}" for n, v in shots.items()
            if isinstance(v, dict) and v.get('state') == 'FAILED']
     required = ('live-preview', 'live-camera-off', 'live-connecting', 'live-after-failed-start', 'live-sending',
-                'live-sending-muted', 'live-reconnecting', 'live-landscape', 'live-tablet', 'live-font-2',
+                'live-sending-muted', 'live-reconnecting', 'live-landscape', 'live-switched', 'live-tablet', 'live-font-2',
                 'live-tablet-landscape', 'live-font-2-landscape', 'live-interrupted', 'live-recording-sending')
     if 'skipped' not in shots and not shots.get('error'):
         for name in required:
