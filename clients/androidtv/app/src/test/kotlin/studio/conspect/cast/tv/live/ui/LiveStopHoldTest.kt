@@ -30,7 +30,7 @@ import java.util.concurrent.TimeUnit
 @Config(sdk = [35])
 @LooperMode(LooperMode.Mode.PAUSED)
 class LiveStopHoldTest {
-    @Test fun statusPublishDoesNotBreakAHoldButPauseCancelsIt() {
+    @Test fun statusPublishPreservesHoldButPauseAndReplacementPreventAStop() {
         val serviceLife = Robolectric.buildService(LiveService::class.java).create()
         val screenIntent = Intent(RuntimeEnvironment.getApplication(), LiveActivity::class.java)
             .putExtra(LiveActivity.EXTRA_INTERRUPTED, true) // Never open the pre-live camera in this test.
@@ -65,8 +65,20 @@ class LiveStopHoldTest {
             main.idleFor(HoldButton.HOLD_MS, TimeUnit.MILLISECONDS)
             assertTrue((state.mode as? LiveMode.Running)?.live == true)
 
+            assertSame(stop, findStop(activity.findViewById(android.R.id.content)))
+            press(stop)
+            main.idleFor(500, TimeUnit.MILLISECONDS)
+            // Replace the controller's broadcast before its next screen publish. The old control is still visible.
+            state.on(LiveEvent.StopAll)
+            val replacement = intent.copy(startedAtMs = 43)
+            state.on(LiveEvent.UserStart(replacement, 101))
+            assertSame(stop, findStop(activity.findViewById(android.R.id.content)))
+            main.idleFor(HoldButton.HOLD_MS, TimeUnit.MILLISECONDS)
+            assertTrue((state.mode as? LiveMode.Running)?.intent == replacement)
+
+            observer(state)
             val current = checkNotNull(findStop(activity.findViewById(android.R.id.content)))
-            assertSame(stop, current)
+            assertNotSame(stop, current)
             press(current)
             main.idleFor(500, TimeUnit.MILLISECONDS)
             observer(state)
