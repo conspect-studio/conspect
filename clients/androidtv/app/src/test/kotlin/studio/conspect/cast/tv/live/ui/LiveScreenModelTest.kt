@@ -159,7 +159,8 @@ class LiveScreenModelTest {
         val healthy = LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, isoWanted = false))
         val isoButton = slot(healthy, Slot.RECORD_ISO)
         assertFalse(isoButton.enabled)
-        assertEquals("ISO unavailable while live", isoButton.label)
+        assertEquals("ISO off", isoButton.label)
+        assertEquals("ISO off · cannot start while live", isoButton.spokenLabel)
         assertTrue(slot(LiveScreenModel.screen(idle.copy(phase = LivePhase.SENDING, isoWanted = true)), Slot.STOP_ISO).hold)
     }
 
@@ -282,7 +283,10 @@ class LiveScreenModelTest {
         val screen = LiveScreenModel.screen(live)
         assertEquals("ISO not recording · not enough free space", screen.banner)
         assertEquals(live.isoProblem, LiveScreenModel.screen(live.copy(iso = true, isoWanted = true)).banner)
-        assertEquals("ISO unavailable while live", slot(screen, Slot.RECORD_ISO).label)
+        val iso = slot(screen, Slot.RECORD_ISO)
+        assertFalse(iso.enabled)
+        assertEquals("ISO off", iso.label)
+        assertEquals("ISO off · not enough free space · cannot start while live", iso.spokenLabel)
     }
 
     @Test fun isoOnlyShowsBatteryAndSoundLossWarnings() {

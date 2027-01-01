@@ -1,5 +1,6 @@
 package studio.conspect.cast.tv.live
 
+import studio.conspect.cast.tv.live.ui.LivePhase
 import studio.conspect.cast.tv.live.ui.LiveScreenModel
 import studio.conspect.cast.tv.live.ui.ScreenFacts
 import studio.conspect.cast.tv.live.ui.Slot
@@ -12,6 +13,10 @@ internal fun verifyLiveReviewState(name: String, facts: ScreenFacts) {
     check(screen.meterInRow == (facts.fontScale == 1f))
     fun hasStop(slot: Slot) = screen.buttons.any { it.slot == slot && it.enabled && it.hold }
     if (name != "interrupted-preview") check(hasStop(Slot.STOP_LIVE))
+    if (facts.phase != LivePhase.IDLE && !facts.isoWanted) {
+        val iso = screen.buttons.single { it.slot == Slot.RECORD_ISO }
+        check(!iso.enabled && iso.label == "ISO off")
+    }
     when (name) {
         "iso-only-muted" -> {
             check(screen.micLabel == "ISO only" && hasStop(Slot.STOP_ISO))

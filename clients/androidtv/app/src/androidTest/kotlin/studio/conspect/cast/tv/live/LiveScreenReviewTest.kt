@@ -44,7 +44,7 @@ class LiveScreenReviewTest {
             val identity = LiveReviewStudioIdentity
             val expectedStudio = if (name == "studio-identity") identity.activeName else identity.incomingName
             val model = LiveScreenModel.screen(facts)
-            val visibleActions = model.buttons.filter { it.slot == Slot.GO_LIVE || it.label == "Mic stopped" }.map { it.label }
+            val visibleActions = model.buttons.filter { it.slot == Slot.GO_LIVE || it.label == "Mic stopped" || it.label == "ISO off" }.map { it.label }
             val expected = listOfNotNull(expectedStudio, model.chip.text, model.chip.pill, model.tally?.text, model.banner, model.noPicture,
                 "ISO only".takeIf { model.info?.isoOnly == true }).toSet()
             val controls = model.buttons.filter { it.hold || it.slot == Slot.GO_LIVE }.map { it.label }.toSet()
@@ -68,6 +68,10 @@ class LiveScreenReviewTest {
                         check(actions.containsAll(controls)) { "$name missing controls: ${controls - actions}" }
                         val missing = (expected + visibleActions) - visible
                         check(missing.isEmpty()) { "$name missing visible text: $missing" }
+                        if (scale == 2f && "ISO off" in visibleActions) {
+                            val iso = labels.single { it.text.toString() == "ISO off" }
+                            check(iso.textSize >= 16f * activity.resources.displayMetrics.density) { "$name ISO label did not enlarge" }
+                        }
                         val overlays = listOfNotNull(expectedStudio, model.tally?.text, model.chip.text,
                             model.chip.pill, model.rec, model.noPicture, model.banner).map { text ->
                             val view = labels.single { it.text.toString() == text }
