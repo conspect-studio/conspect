@@ -209,7 +209,7 @@ class LiveLabInstaller : ContentProvider() {
             val pin = cfg.getString("pin")
             LiveService.rigFactory = { _, _, changed ->
                 val leases = EnginePublishLeases(HttpsEngineHttp(pinned(pin)), cfg.getString("receiver"), cfg.getString("source"),
-                    { cfg.getString("token") }, System::currentTimeMillis)
+                     { cfg.getString("token") }, SystemClock::elapsedRealtime)
                 var publisher: MoqPublisher? = null
                 // real=1 (screenshots): the emulator's camera and mic, so the live screen shows what a phone shows.
                 val real = cfg.optBoolean("real")

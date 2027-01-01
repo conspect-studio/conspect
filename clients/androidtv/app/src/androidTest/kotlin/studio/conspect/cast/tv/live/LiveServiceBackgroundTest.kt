@@ -108,7 +108,7 @@ class LiveServiceBackgroundTest {
         val leases: LeaseSource = if (receiver != null) {
             EnginePublishLeases(HttpsEngineHttp(PinnedTls.factory(checkNotNull(args.getString("moqFingerprint")))),
                 receiver, checkNotNull(args.getString("moqSource")), { checkNotNull(args.getString("moqToken")) },
-                System::currentTimeMillis)
+                 SystemClock::elapsedRealtime)
         } else ProbeLeases("https://10.0.2.2:${checkNotNull(args.getString("moqPort")).toInt()}/moq/?probe-publish=1")
         var publisher: MoqPublisher? = null
         var rig: LiveRig? = null
@@ -201,7 +201,7 @@ class LiveServiceBackgroundTest {
         val fp = checkNotNull(args.getString("moqFingerprint"))
         val tls = MoqTls(listOf(fp))
         val leases = EnginePublishLeases(HttpsEngineHttp(PinnedTls.factory(fp)), checkNotNull(args.getString("moqReceiver")),
-            checkNotNull(args.getString("moqSource")), { checkNotNull(args.getString("moqToken")) }, System::currentTimeMillis)
+            checkNotNull(args.getString("moqSource")), { checkNotNull(args.getString("moqToken")) }, SystemClock::elapsedRealtime)
         val ctx = instrumentation.targetContext
         val playBase = "https://10.0.2.2:${checkNotNull(args.getString("moqPort")).toInt()}/moq/"
         val playLeases = RefillPlayLeases(java.io.File(ctx.filesDir, "moq-refill.txt"), playBase)
