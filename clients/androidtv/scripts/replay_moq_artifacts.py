@@ -11,14 +11,15 @@ import ci_moq_probe as mp
 
 def events_from_log(text: str) -> list[dict]:
     out = []
-    for m in re.finditer(r'(\d{4}-\d\d-\d\dT[\d:.]+)Z background event t=(\d+)s (\S+) exit=\S*'
+    for m in re.finditer(r'(\d{4}-\d\d-\d\dT[\d:.]+)Z background event t=(\d+)s (\S+) exit=\[((?:-?\d+(?:, -?\d+)*)?)\]'
                          r'(?: offset_ms=(-?\d+|None) clock_error_ms=([\d.]+|None))?', text):
         from datetime import datetime, timezone
         ts = datetime.fromisoformat(m.group(1)[:26]).replace(tzinfo=timezone.utc).timestamp()
-        row = dict(t=int(m.group(2)), event=m.group(3), exit=[0], unix_ms=int(ts * 1000))
+        codes = [int(code) for code in m.group(4).split(',') if code.strip()]
+        row = dict(t=int(m.group(2)), event=m.group(3), exit=codes, unix_ms=int(ts * 1000))
         # Runs before the measured offset (9e82f26c and older) log none: their events replay as "clock not measured".
-        if m.group(4) not in (None, 'None'):
-            row.update(offset_ms=int(m.group(4)), clock_error_ms=float(m.group(5)))
+        if m.group(5) not in (None, 'None') and m.group(6) not in (None, 'None'):
+            row.update(offset_ms=int(m.group(5)), clock_error_ms=float(m.group(6)))
         out.append(row)
     return out
 

@@ -379,17 +379,25 @@ class ReceiverTest(unittest.TestCase):
         lmk = dict(good, killed=False, watchdog_posted_s=None)
         self.assertEqual(mp.require_kill({'sigkill': good, 'lmk': lmk, 'late-tap': late}), [])
         self.assertEqual(mp.require_kill({'skipped': 'probe'}), [])
+        self.assertTrue(any('late-tap' in msg for msg in mp.require_kill({'sigkill': good})))
+        self.assertTrue(any('sigkill' in msg for msg in mp.require_kill({'late-tap': late})))
+        aborted = mp.require_kill({'sigkill': good, 'lmk': dict(lmk, live_before_kill=False)})
+        self.assertTrue(any('lmk: the lab never went live' in msg for msg in aborted))
+        self.assertTrue(any('late-tap' in msg for msg in aborted))
+        self.assertTrue(mp.require_kill({}))
+        self.assertEqual(mp.require_kill({'sigkill': good, 'late-tap': late}), ['lmk: missing required kill round'])
+        complete = {'sigkill': good, 'lmk': lmk, 'late-tap': late}
         # The sticky restart alone does not count: the watchdog must alert by itself.
-        self.assertEqual(len(mp.require_kill({'sigkill': dict(good, watchdog_posted_s=None)})), 1)
-        self.assertEqual(len(mp.require_kill({'sigkill': dict(good, watchdog_posted_s=6.0)})), 1)
-        self.assertEqual(len(mp.require_kill({'sigkill': dict(good, tap_resumed=None)})), 1)
+        self.assertEqual(len(mp.require_kill(dict(complete, sigkill=dict(good, watchdog_posted_s=None)))), 1)
+        self.assertEqual(len(mp.require_kill(dict(complete, sigkill=dict(good, watchdog_posted_s=6.0)))), 1)
+        self.assertEqual(len(mp.require_kill(dict(complete, sigkill=dict(good, tap_resumed=None)))), 1)
         for change in (dict(tap_resumed=True, tap_video=40), dict(intent_after_tap='present'),
                        dict(intent_after_tap='unknown'), dict(tap_via='shell'), dict(tap_says={})):
-            self.assertTrue(mp.require_kill({'sigkill': dict(good, **change)}), change)
-        self.assertEqual(len(mp.require_kill({'late-tap': dict(late, tap_resumed=True)})), 1)
-        self.assertEqual(len(mp.require_kill({'late-tap': dict(late, intent_after_tap='present')})), 1)
-        self.assertEqual(len(mp.require_kill({'late-tap': dict(late, tap_says=dict(chip='Not live', banner='-'))})), 1)
-        self.assertEqual(len(mp.require_kill({'sigkill': dict(good, killed=False)})), 1)
+            self.assertTrue(mp.require_kill(dict(complete, sigkill=dict(good, **change))), change)
+        self.assertEqual(len(mp.require_kill(complete | {'late-tap': dict(late, tap_resumed=True)})), 1)
+        self.assertEqual(len(mp.require_kill(complete | {'late-tap': dict(late, intent_after_tap='present')})), 1)
+        self.assertEqual(len(mp.require_kill(complete | {'late-tap': dict(late, tap_says=dict(chip='Not live', banner='-'))})), 1)
+        self.assertEqual(len(mp.require_kill(dict(complete, sigkill=dict(good, killed=False)))), 1)
 
     def test_lmk_without_a_kill_reads_not_tested(self):
         self.assertTrue(mp.round_verdict('lmk', True, False).startswith('not tested'))
@@ -424,7 +432,8 @@ class ReceiverTest(unittest.TestCase):
         self.assertLessEqual(sum(slept), mp.LIVE_WAIT_S)       # no kill, no 15 s alert wait
         self.assertFalse(any('kill' in a for a in calls if 'run-as' in a))
         bad = mp.require_kill(rounds)
-        self.assertEqual(len(bad), 1); self.assertIn('never went live', bad[0]); self.assertIn('rig installed', bad[0])
+        self.assertEqual(bad[:2], ['lmk: missing required kill round', 'late-tap: missing required kill round'])
+        self.assertEqual(len(bad), 3); self.assertIn('never went live', bad[2]); self.assertIn('rig installed', bad[2])
 
     def test_exit_reason_takes_the_newest(self):
         dump = ('ApplicationExitInfo #0:\n  timestamp=2026-12-25 pid=123 realUid=10150 packageUid=10150 definingUid=10150 user=0\n'

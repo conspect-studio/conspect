@@ -2294,17 +2294,20 @@ def not_live_state(sh, log: str, kill: str) -> dict:
 
 def require_kill(rounds: dict) -> list[str]:
     """The watchdog alone must alert within ALERT_MAX_S of a SIGKILL; a tap inside the window resumes, after it
-    does not. The lmk round is reported, not required (a foreground service is usually not killable that way)."""
-    if 'skipped' in rounds:
+    does not. The lmk round must go live, but a foreground service may resist that kill."""
+    if set(rounds) == {'skipped'}:
         return []
-    bad = []
+    bad = [f'{mode}: missing required kill round' for mode in ('sigkill', 'lmk', 'late-tap') if mode not in rounds]
     for mode, r in rounds.items():
-        if mode == 'lmk':
-            continue  # reported with its verdict ('not tested' unless a kill happened); never counted as passed
-        if not r['live_before_kill']:
+        if mode == 'skipped':
+            bad.append('cannot skip part of the kill qualification')
+            continue
+        if not r.get('live_before_kill'):
             bad.append(f'{mode}: the lab never went live (pid={r.get("app_pid")}, '
                        f'service={r.get("live_service_running")}, lab={r.get("lab_lines")}, am={r.get("am_lines")})')
             continue
+        if mode == 'lmk' and not r['killed']:
+            continue  # Live but not killable: report as not tested.
         if not r['killed']:
             bad.append(f'{mode}: not killed while live (killed=False)')
             continue
