@@ -1,3 +1,5 @@
+import java.io.File
+
 plugins {
     alias(libs.plugins.android.application)
 }
@@ -59,7 +61,7 @@ android {
         warningsAsErrors = false
         // Print every finding in the CI log, not only the first (the HTML report is not uploaded).
         textReport = true
-        textOutput = file("stdout")
+        textOutput = File("stdout")
         lintConfig = file("lint.xml")
     }
 
