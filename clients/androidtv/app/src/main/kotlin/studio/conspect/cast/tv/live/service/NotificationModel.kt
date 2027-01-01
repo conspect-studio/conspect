@@ -167,8 +167,8 @@ internal object NotificationModel {
             title == Text.LIVE_TITLE_MIC_SILENT -> Text.LIVE_TEXT_MIC_SILENT
             f.inCall -> Text.LIVE_TEXT_MIC_IN_CALL
             f.micWanted && f.muted -> Text.LIVE_TEXT_MIC_MUTED
-            f.qualityLowered -> Text.LIVE_TEXT_QUALITY_LOWERED
             f.iso && f.isoUnavailable -> isoUnavailableText(f)
+            f.qualityLowered -> Text.LIVE_TEXT_QUALITY_LOWERED
             f.iso -> Text.LIVE_TEXT_AND_RECORDING
             else -> Text.LIVE_TEXT_ONLY_STOP_ENDS
         }

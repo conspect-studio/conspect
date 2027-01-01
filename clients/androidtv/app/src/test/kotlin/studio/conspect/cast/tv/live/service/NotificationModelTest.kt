@@ -9,6 +9,14 @@ class NotificationModelTest {
     private val base = OffScreenFacts(Sending.SENDING, camera = true, micOn = true, micWanted = true, muted = false,
         inCall = false, iso = true, notSendingS = 0, qualityLowered = false)
 
+    @Test fun missingRecordingTakesPriorityOverLowerQuality() {
+        val reduced = base.copy(qualityLowered = true)
+        assertEquals(Text.LIVE_TEXT_QUALITY_LOWERED, NotificationModel.ongoingText(reduced).second)
+        val failed = reduced.copy(isoUnavailable = true)
+        assertEquals(Text.LIVE_TEXT_ISO_UNAVAILABLE, NotificationModel.ongoingText(failed).second)
+        assertEquals(Text.LIVE_TEXT_ISO_NO_PICTURE, NotificationModel.ongoingText(failed.copy(isoNoPicture = true)).second)
+    }
+
     @Test fun aWantedButUnavailableTakeDoesNotAdvertiseRecording() {
         val waiting = base.copy(isoUnavailable = true)
         assertEquals(Text.LIVE_TEXT_ISO_UNAVAILABLE, NotificationModel.ongoingText(waiting).second)

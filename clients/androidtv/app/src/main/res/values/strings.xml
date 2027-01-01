@@ -125,7 +125,7 @@
     <string name="live_text_mic_in_call">Mic in call · the picture is still being sent</string>
     <string name="live_text_mic_muted">Mic muted · the picture is still being sent</string>
     <string name="live_text_mic_silent">Conspect does not send mic sound now.</string>
-    <string name="live_text_quality_lowered">Lower quality while the phone is warm · steps back up by itself</string>
+    <string name="live_text_quality_lowered">Live quality reduced · adjusts automatically</string>
     <string name="live_text_and_recording">Recording too · only Stop ends it</string>
     <string name="live_text_only_stop_ends">Only Stop ends it</string>
     <string name="live_alert_left_text">You left the app. Conspect keeps broadcasting to %1$s.</string>
