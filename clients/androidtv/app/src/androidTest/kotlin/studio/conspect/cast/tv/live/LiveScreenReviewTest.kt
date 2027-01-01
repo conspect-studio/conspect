@@ -58,36 +58,67 @@ class LiveScreenReviewTest {
             try {
                 ActivityScenario.launch<LiveActivity>(launch).use { scenario ->
                     fun checkVisible() = scenario.onActivity { activity ->
+                        check(activity.hasWindowFocus()) { "$name lost window focus" }
                         check(activity.resources.configuration.fontScale == scale)
                         val views = visibleViews(activity.window.decorView).toList()
-                        val visible = views.filterIsInstance<TextView>().map { it.text.toString() }.toSet()
-                        val actions = views.mapNotNull { it.contentDescription?.toString() }.toSet()
+                        val labels = views.filterIsInstance<TextView>()
+                        val visible = labels.filter { fullyVisible(it) && fullyReadable(it) }.map { it.text.toString() }.toSet()
+                        val actions = views.filter { fullyVisible(it) }.mapNotNull { it.contentDescription?.toString() }.toSet()
                         check(actions.containsAll(controls)) { "$name missing controls: ${controls - actions}" }
                         check(visible.containsAll(expected)) { "$name missing visible text: ${expected - visible}" }
-                        if (name == "studio-identity") check(identity.incomingName !in visible)
+                        if (name == "studio-identity") check(labels.none { it.text.toString() == identity.incomingName })
                     }
                     instrumentation.waitForIdleSync()
                     instrumentation.uiAutomation.waitForIdle(300, 5_000)
                     checkVisible()
                     // View layout can become idle before the emulator presents the first frame.
                     SystemClock.sleep(850)
-                    val raw = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
-                    val bitmap = try {
-                        checkNotNull(raw.copy(Bitmap.Config.ARGB_8888, false))
-                    } finally {
-                        raw.recycle()
-                    }
-                    try {
-                        checkVisible()
-                        shots.record(name, bitmap)
-                    } finally {
-                        bitmap.recycle()
+                    captureStable(name, instrumentation.uiAutomation, { checkVisible() }) { frame ->
+                        shots.record(name, frame)
                     }
                 }
             } finally {
                 instrumentation.runOnMainSync { LiveLayoutOverrides.current = null }
             }
         }
+    }
+
+    private fun captureStable(name: String, automation: android.app.UiAutomation, verify: () -> Unit, save: (Bitmap) -> Unit) {
+        var previous: Bitmap? = null
+        try {
+            repeat(12) {
+                verify()
+                val raw = checkNotNull(automation.takeScreenshot())
+                val current = try { checkNotNull(raw.copy(Bitmap.Config.ARGB_8888, false)) }
+                finally { raw.recycle() }
+                val before = previous
+                previous = current
+                val stable = try { before?.sameAs(current) == true } finally { before?.recycle() }
+                if (stable) {
+                    verify()
+                    save(current)
+                    return
+                }
+                SystemClock.sleep(150)
+            }
+            error("$name did not reach a stable screenshot")
+        } finally {
+            previous?.recycle()
+        }
+    }
+
+    private fun fullyReadable(view: TextView): Boolean {
+        val layout = view.layout ?: return false
+        val width = view.width - view.compoundPaddingLeft - view.compoundPaddingRight
+        val height = view.height - view.compoundPaddingTop - view.compoundPaddingBottom
+        return layout.lineCount > 0 && layout.height <= height &&
+            layout.getLineEnd(layout.lineCount - 1) == view.text.length &&
+            (0 until layout.lineCount).all { layout.getEllipsisCount(it) == 0 && layout.getLineWidth(it) <= width + 1 }
+    }
+
+    private fun fullyVisible(view: View): Boolean {
+        val bounds = android.graphics.Rect()
+        return view.getGlobalVisibleRect(bounds) && bounds.width() == view.width && bounds.height() == view.height
     }
 
     private fun visibleViews(view: View): Sequence<View> = sequence {

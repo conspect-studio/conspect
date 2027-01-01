@@ -21,7 +21,8 @@ class ReviewTests(unittest.TestCase):
 python3() {
   if [[ $1 != scripts/ci_iso_phone.py ]]; then command python3 "$@"; return; fi
   debug=app; test=instrumentation
-  if [[ $2 == iso-review-tablet ]]; then
+  [[ $2 == "${FORM_FACTOR%-pair}-${3##*/}" ]] || return 8
+  if [[ $2 == *-tablet ]]; then
     case "$FAILURE" in
       capture) return 9 ;;
       app) debug=other ;;
@@ -32,11 +33,12 @@ python3() {
   printf '{"debug_sha256":"%s","test_sha256":"%s"}\\n' "$debug" "$test" > "$3/evidence/provenance.json"
 }
 '''
-        for failure, status in (('', 0), ('capture', 9), ('app', 1), ('test', 1)):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+        failures = (('', 0), ('capture', 9), ('app', 1), ('test', 1))
+        for mode, (failure, status) in ((mode, case) for mode in ('iso-review-pair', 'live-review-pair') for case in failures):
+            with self.subTest(mode=mode, failure=failure), tempfile.TemporaryDirectory() as tmp:
                 result = subprocess.run(
                     ['bash', '-euo', 'pipefail', '-c', fixture + script],
-                    env=dict(os.environ, FORM_FACTOR='iso-review-pair', RUNNER_TEMP=tmp, FAILURE=failure),
+                    env=dict(os.environ, FORM_FACTOR=mode, RUNNER_TEMP=tmp, FAILURE=failure),
                     capture_output=True, text=True, timeout=15,
                 )
                 self.assertEqual(result.returncode, status, result.stdout + result.stderr)

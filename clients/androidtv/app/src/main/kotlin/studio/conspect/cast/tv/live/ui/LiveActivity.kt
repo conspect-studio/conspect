@@ -546,9 +546,13 @@ class LiveActivity : Activity() {
             bottom.layoutParams = LinearLayout.LayoutParams(dp(sideWidthDp()), MATCH_PARENT)
             bottom.setPadding(dp(8), dp(8), dp(8), dp(8))
             micLine.removeView(infoRight)
+            // A 200 dp side panel cannot fit the mic, meter and ISO-only badge together.
+            // Keep the badge independent of the meter row, which disappears at normal scale.
+            micLine.removeView(isoOnly)
+            bottom.addView(isoOnly, 1, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             (meter.layoutParams as LinearLayout.LayoutParams).width = dp(64)
             infoRight.gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            bottom.addView(infoRight, 1, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            bottom.addView(infoRight, 2, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             bottom.addView(slots, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
             slots.addOnLayoutChangeListener { _, _, t, _, b, _, ot, _, ob -> if (b - t != ob - ot) root.post { render() } }
         } else bottom.addView(slots, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
