@@ -106,6 +106,61 @@ class LiveRigBackoffTest {
         assertEquals(2, alerts)
     }
 
+    @Test fun aMicFailureReachesTheRunningTakeEachTime() = withRig(iso = true, mic = true) {
+        val take = takes.single()
+        fail("audioFailed")
+        assertEquals(1, take.micFailures)
+        advance(61_000) // the mic was started again
+        fail("audioFailed")
+        assertEquals(2, take.micFailures)
+        assertEquals("the take goes on", 1, takes.size)
+    }
+
+    @Test fun aMicFailureWithoutATakeIsOnlyTheMics() = withRig(iso = false, mic = true) {
+        fail("audioFailed")
+        assertTrue(takes.isEmpty())
+    }
+
+    /** The camera gives nothing while the mic keeps the file growing. */
+    private fun Fixture.stopCamera(): Take {
+        val take = takes.last()
+        take.pictures = 30
+        repeat(4) { take.bytes += 1024; take.fragments += 1; advance(1_000) }
+        return take
+    }
+
+    @Test fun aCameraStallIsNamedAndClearsWhenPicturesReturn() = withRig(iso = true, mic = true) {
+        val alerts = mutableListOf<IsoStall>()
+        rig.onIsoStalled = { alerts += it }
+        val take = stopCamera()
+        assertEquals(listOf(IsoStall.CAMERA), alerts)
+        assertEquals(IsoStall.CAMERA, rig.isoStall)
+        assertEquals(IsoStall.CAMERA.problem, rig.isoProblem)
+        assertFalse(rig.isoRecording)
+        take.pictures = 60
+        take.bytes += 1024
+        advance(1_000)
+        assertNull(rig.isoStall)
+        assertTrue(rig.isoRecording)
+        assertEquals("ISO video has gaps · the take is incomplete", rig.isoProblem)
+        assertEquals(1, alerts.size)
+    }
+
+    @Test fun aRecorderFaultDuringACameraStallIsTheStorageAlarm() = withRig(iso = true, mic = true) {
+        val alerts = mutableListOf<IsoStall>()
+        rig.onIsoStalled = { alerts += it }
+        checkNotNull(stopCamera().onFault).invoke()
+        queue.idle()
+        assertEquals(listOf(IsoStall.CAMERA, IsoStall.STORAGE), alerts)
+        assertEquals(IsoStall.STORAGE.problem, rig.isoProblem)
+        assertEquals(2, takes.size)
+        // The replacement has no picture yet either, which does not prove that storage works.
+        takes.last().pictures = 0
+        advance(1_000)
+        assertEquals(IsoStall.STORAGE.problem, rig.isoProblem)
+        assertEquals(2, alerts.size)
+    }
+
     /** [part] is the running instance, or null while a rebuild is waiting. */
     private fun Fixture.checkBackoff(fault: () -> Unit, part: () -> Any?) {
         assertNotNull("part did not start", part())
@@ -206,6 +261,10 @@ class LiveRigBackoffTest {
         override val framesDropped = 0L
         override var bytes = 0L
         override var fragments = 0
+        var micFailures = 0
+        override fun micFailed() { micFailures++ }
+        var pictures: Long? = null
+        override val picturesEncoded: Long? get() = pictures
         override fun frame(image: Image) = Unit
         override fun frameFilled(ns: Long, waitMs: Long, fill: (Array<Image.Plane>) -> Unit) = Unit
         override fun pcm(block: ShortArray, us: Long) = Unit

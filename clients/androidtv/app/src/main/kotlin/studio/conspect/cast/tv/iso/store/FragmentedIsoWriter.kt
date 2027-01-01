@@ -17,8 +17,8 @@ import java.nio.ByteBuffer
  * is no 4 GB ceiling on any Android version (MediaMuxer had one before Android 11).
  *
  * Samples arrive as encoder output: AVC/HEVC in length-prefixed (AVCC/HVCC) form with the codec configuration record
- * given up front, AAC as raw access units with its AudioSpecificConfig. Fragments cut at a video keyframe once
- * [fragmentUs] has passed, so every fragment starts decodable. [flushFragment] writes and fsyncs; callers run it off
+ * given up front, AAC as raw access units with its AudioSpecificConfig. After [fragmentUs], audio can cut a fragment
+ * without a video keyframe. Decode from a sync sample, not an arbitrary fragment boundary. [flushFragment] writes and fsyncs; callers run it off
  * the encoder thread. Not thread safe: one writer thread.
  *
  * At a clean [close] the file is complete as it stands (fragmented MP4 needs no index rewrite). After an abrupt end,

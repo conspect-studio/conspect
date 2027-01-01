@@ -63,6 +63,16 @@ class LiveNotificationsBuildTest {
         }
     }
 
+    @Test fun onlyTheStorageAlertSpeaksOfSpace() {
+        val space = Regex("space|storage|not saving|disk", RegexOption.IGNORE_CASE)
+        for (t in listOf(Text.LIVE_ALERT_ISO_NO_PICTURE, Text.LIVE_ALERT_ISO_NO_PICTURE_TEXT, Text.LIVE_TEXT_ISO_NO_PICTURE)) {
+            val s = ctx.getString(LiveNotifications.res(t, false))
+            assertFalse(s, space.containsMatchIn(s))
+        }
+        assertFalse(space.containsMatchIn(IsoStall.CAMERA.problem))
+        assertTrue(ctx.getString(LiveNotifications.res(Text.LIVE_ALERT_ISO_STALLED_TEXT, false)).contains("free space"))
+    }
+
     @Test fun everyTextHasAResourceThatResolves() {
         for (t in Text.entries) for (public in listOf(true, false))
             assertTrue(t.name, ctx.getString(LiveNotifications.res(t, public)).isNotBlank())

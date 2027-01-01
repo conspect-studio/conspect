@@ -451,7 +451,7 @@ class LiveService : Service() {
         val facts = OffScreenFacts(sending, camera = camera, micOn = mic, micWanted = i.mic,
             muted = controller.muted, inCall = controller.inCall, iso = r?.iso ?: i.iso,
             notSendingS = offScreen.notSendingS(now), qualityLowered = lastStep != DeviceStep.FULL,
-            isoUnavailable = liveRig?.isoRecording != true)
+            isoUnavailable = liveRig?.isoRecording != true, isoNoPicture = liveRig?.isoStall == IsoStall.CAMERA)
         val since = System.currentTimeMillis() - (r?.let { now - it.sinceMs } ?: 0)
         return LiveSummary(facts, live, i.destination, controller.confirmingStop, since)
     }
@@ -538,8 +538,11 @@ class LiveService : Service() {
                 if (rig == null) rig = rigFactory?.invoke(applicationContext, fx.intent) { main.post { rigChanged() } }
                 activeRig = rig
                 displayRotated()
-                // Audible on screen or off: a recording that stopped reaching storage is never silent (lead).
-                (rig as? LiveRig)?.onIsoStalled = { main.post { post(listOf(OffScreenEvent.ISO_STALLED)) } }
+                // Audible on screen or off: a recording that stopped reaching storage or lost its picture is never silent (lead).
+                (rig as? LiveRig)?.onIsoStalled = { reason -> main.post { post(listOf(when (reason) {
+                    IsoStall.STORAGE -> OffScreenEvent.ISO_STALLED
+                    IsoStall.CAMERA -> OffScreenEvent.ISO_NO_PICTURE
+                })) } }
                 (rig as? LiveRig)?.onIsoStartFailed = { reason -> main.post { apply(controller.on(LiveEvent.IsoStartFailed(reason))) } }
                 (rig as? LiveRig)?.onIsoStorageFull = { main.post {
                     apply(controller.on(LiveEvent.IsoStorageFull))

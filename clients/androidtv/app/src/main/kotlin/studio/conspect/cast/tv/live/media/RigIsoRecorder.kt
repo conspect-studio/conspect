@@ -80,6 +80,8 @@ internal class RigIsoRecorder(
     /** Queue time per video pts, for the encoder's own latency (input queued to output out): [MediaStages]. */
     private val queuedNs = HashMap<Long, Long>()
     private val pendingPcm = IsoPcmQueue<Pair<ShortArray, Long>>()
+    private val mic = IsoMicContinuity()
+    @Volatile private var firstPictureUs: Long? = null
     private val silence = IsoSilenceFill()
     private val audioDrain = IsoAudioDrain(pendingPcm, ::queueAudioBlock, ::endAudio) {
         silence.next()?.let { ShortArray(LiveAudioEncoder.BLOCK) to it }
@@ -93,7 +95,7 @@ internal class RigIsoRecorder(
     private val early = IsoStartupSamples<Triple<Boolean, ByteArray, MediaCodec.BufferInfo>>()
     val aacDropped: Long get() = early.audioDropped
     val startupComplete: Boolean get() = early.complete
-    val soundLost: Boolean get() = pcmDropped > 0 || early.soundLost || silence.used
+    val soundLost: Boolean get() = pcmDropped > 0 || early.soundLost || silence.used || mic.lost
     private var lastAudioUs = -1L
     /** Linearizes PCM post admission with finish's barrier post. */
     private val pcmAdmission = Any()
@@ -275,6 +277,10 @@ internal class RigIsoRecorder(
         } catch (e: IllegalStateException) { fail(e); false }
     }
 
+    fun micFailed() = synchronized(pcmAdmission) {
+        if (audio != null && accepting) mic.failed()
+    }
+
     /** Mic thread. One 1024-sample block on the session clock. Bounded: the oldest is dropped first. */
     fun pushPcm(pcm: ShortArray, ptsUs: Long) { guard("iso.pcm", ::fail) { pushPcmUnguarded(pcm, ptsUs) } }
 
@@ -284,8 +290,10 @@ internal class RigIsoRecorder(
             if (!accepting) return
             // Mic thread: where a hole starts is told apart here. A stamp gap is upstream (the mic); a queue drop is ours.
             pcmIn++
+            val durationUs = pcm.size * 1_000_000L / LiveAudioEncoder.RATE
+            mic.block(ptsUs, durationUs, android.os.SystemClock.elapsedRealtime(), firstPictureUs)
             if (lastPcmEndUs != Long.MIN_VALUE) pcmGapMaxUs = maxOf(pcmGapMaxUs, ptsUs - lastPcmEndUs)
-            lastPcmEndUs = ptsUs + pcm.size * 1_000_000L / LiveAudioEncoder.RATE
+            lastPcmEndUs = ptsUs + durationUs
             audioHandler.post {
                 if (!silence.mic(ptsUs)) return@post
                 if (pendingPcm.offer(pcm to ptsUs)) pcmDropped++
@@ -326,6 +334,7 @@ internal class RigIsoRecorder(
                 // AAC PTS must not go backwards in the file: a repeated stamp is nudged by 1 µs.
                 if (!isVideo) { if (info.presentationTimeUs <= lastAudioUs) info.presentationTimeUs = lastAudioUs + 1; lastAudioUs = info.presentationTimeUs }
                 val bytes = ByteArray(info.size); buf.position(info.offset); buf.get(bytes)
+                if (isVideo && firstPictureUs == null) firstPictureUs = info.presentationTimeUs
                 if (isVideo && audio != null && silence.picture(info.presentationTimeUs)) audioHandler.post { pullSilence() }
                 if (isVideo) keyCadence(info.presentationTimeUs, info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0)
                 if (isVideo) synchronized(queuedNs) { queuedNs.remove(info.presentationTimeUs) }
@@ -500,7 +509,10 @@ internal class RigIsoRecorder(
         synchronized(pcmAdmission) {
             accepting = false
             if (audio == null) drainLatch.countDown()
-            else audioHandler.post { finishAudioDrain(drainLatch) }
+            else {
+                mic.stop(stopRequestedMs)
+                audioHandler.post { finishAudioDrain(drainLatch) }
+            }
         }
         if (inputSurface != null) handler.post { if (!videoEnded) { videoEnded = true
             runCatching { video.signalEndOfInputStream() }.onFailure { videoDone.countDown() } } }

@@ -59,6 +59,7 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
                              private val fault: IsoRecorderFault) : LiveRig.IsoTake {
         override fun frame(image: Image) { rec.offerImage(image) }
         override fun frameFilled(ns: Long, waitMs: Long, fill: (Array<Image.Plane>) -> Unit) { rec.offerFilled(ns, waitMs, fill) }
+        override fun micFailed() = rec.micFailed()
         override fun pcm(block: ShortArray, us: Long) = rec.pushPcm(block, us)
         override val framesDropped: Long get() = rec.framesDropped
         override val bytes: Long get() = rec.bytes

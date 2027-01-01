@@ -73,6 +73,7 @@ internal object LiveNotifications {
         Text.LIVE_TITLE_RECORDING_ONLY -> R.string.live_title_recording_only
         Text.LIVE_TITLE_ISO_UNAVAILABLE -> R.string.live_title_iso_unavailable
         Text.LIVE_TEXT_ISO_UNAVAILABLE -> R.string.live_text_iso_unavailable
+        Text.LIVE_TEXT_ISO_NO_PICTURE -> R.string.live_text_iso_no_picture
         Text.LIVE_TITLE_STOPPING -> R.string.live_title_stopping
         Text.LIVE_TEXT_NOT_SENDING_FOR -> R.string.live_text_not_sending_for
         Text.LIVE_TEXT_STILL_TRYING -> R.string.live_text_still_trying
@@ -127,6 +128,8 @@ internal object LiveNotifications {
         Text.LIVE_ALERT_REFUSED_TEXT -> R.string.live_alert_refused_text
         Text.LIVE_ALERT_ISO_STALLED -> R.string.live_alert_iso_stalled
         Text.LIVE_ALERT_ISO_STALLED_TEXT -> R.string.live_alert_iso_stalled_text
+        Text.LIVE_ALERT_ISO_NO_PICTURE -> R.string.live_alert_iso_no_picture
+        Text.LIVE_ALERT_ISO_NO_PICTURE_TEXT -> R.string.live_alert_iso_no_picture_text
     }
 
     /** Model key (a [Text] name) to resource; an unknown key throws (only tests pass keys). */

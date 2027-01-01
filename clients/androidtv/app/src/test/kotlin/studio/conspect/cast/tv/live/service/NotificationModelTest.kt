@@ -17,6 +17,22 @@ class NotificationModelTest {
         assertTrue(NotificationModel.applies(OffScreenEvent.ISO_STALLED, alone))
     }
 
+    /** A camera that gives no pictures is not a disk: no alert or status may send the user to check storage. */
+    @Test fun aCameraStallHasItsOwnWordsWhetherOrNotLive() {
+        for (sending in Sending.entries) {
+            val f = base.copy(sending = sending, isoUnavailable = true, isoNoPicture = true)
+            assertTrue(NotificationModel.applies(OffScreenEvent.ISO_NO_PICTURE, f))
+            val line = NotificationModel.alert(OffScreenEvent.ISO_NO_PICTURE, f)
+            assertEquals(Text.LIVE_ALERT_ISO_NO_PICTURE to Text.LIVE_ALERT_ISO_NO_PICTURE_TEXT, line.titleText to line.bodyText)
+            assertEquals(Priority.HIGH to Cue.SOUND_AND_HAPTIC, line.priority to line.cue)
+        }
+        val noPicture = base.copy(isoUnavailable = true, isoNoPicture = true)
+        assertEquals(Text.LIVE_TEXT_ISO_NO_PICTURE, NotificationModel.ongoingText(noPicture).second)
+        assertEquals(Text.LIVE_TITLE_ISO_UNAVAILABLE to Text.LIVE_TEXT_ISO_NO_PICTURE,
+            NotificationModel.ongoingText(noPicture.copy(sending = Sending.NOTHING_LIVE)))
+        assertFalse(NotificationModel.applies(OffScreenEvent.ISO_NO_PICTURE, noPicture.copy(sending = Sending.NOTHING_LIVE, iso = false)))
+    }
+
     @Test fun neverSaysSendingWhenNothingIsSent() {
         for (s in listOf(Sending.NOT_SENDING, Sending.NOTHING_LIVE)) for (call in listOf(true, false)) {
             val (title, _) = NotificationModel.ongoing(base.copy(sending = s, inCall = call))
@@ -46,7 +62,7 @@ class NotificationModelTest {
 
     @Test fun recordingOnlyPostsOnlyRecordingAlertsAndNeverSpeaksOfLive() {
         val iso = base.copy(sending = Sending.NOTHING_LIVE)
-        val kept = setOf(OffScreenEvent.ISO_STALLED, OffScreenEvent.STORAGE_FULL, OffScreenEvent.BATTERY_LOW,
+        val kept = setOf(OffScreenEvent.ISO_STALLED, OffScreenEvent.ISO_NO_PICTURE, OffScreenEvent.STORAGE_FULL, OffScreenEvent.BATTERY_LOW,
             OffScreenEvent.MIC_TAKEN, OffScreenEvent.MIC_BACK)
         assertEquals(kept, OffScreenEvent.entries.filter { NotificationModel.applies(it, iso) }.toSet())
         val noMic = OffScreenEvent.entries.filter { NotificationModel.applies(it, iso.copy(micWanted = false)) }

@@ -138,6 +138,7 @@ internal class LiveRig(
         /** Completed, synced media fragments. The file header does not count. */
         val fragments: Int get() = 0
         /** Sound was lost from the take (a mic block dropped): shown at once, and the take is published incomplete. */
+        fun micFailed() {}
         val soundLost: Boolean get() = false
         /** Frames offered by the camera, frames the ISO encoder refused (no free input), samples written (item 8). */
         fun flushPressure() = Unit
@@ -156,9 +157,10 @@ internal class LiveRig(
     /** The ISO is recording now (REC on the screen). */
     val isoRecording: Boolean get() = iso != null && growth?.stalled == false
     @Volatile private var growth: IsoGrowth? = null
-    private val writeProblem = "The ISO is not writing to storage"
-    /** Called on the rig thread once when the ISO stops growing on disk; the service alerts audibly. */
-    @Volatile var onIsoStalled: (() -> Unit)? = null
+    /** Why the running take is stalled, or null. */
+    val isoStall: IsoStall? get() = growth?.stall
+    /** Called on the rig thread once per reason when the ISO stops recording as it should; the service alerts audibly. */
+    @Volatile var onIsoStalled: ((IsoStall) -> Unit)? = null
     @Volatile var onIsoStartFailed: ((String) -> Unit)? = null
     @Volatile var onIsoStorageFull: (() -> Unit)? = null
     private val isoFaultRetry = IsoFaultRetry()
@@ -179,11 +181,16 @@ internal class LiveRig(
             return
         }
         val fragments = take.fragments
-        if (g.sample(nowMs(), take.fileBytes, take.written, fragments, take.picturesEncoded)) {
-            isoProblem = writeProblem
-            android.util.Log.w("LiveRig", "iso stalled bytes=${take.fileBytes} written=${take.written} ${take.stats}")
-            onIsoStalled?.invoke(); onChanged()
-        } else if (!g.stalled && isoProblem == writeProblem) {
+        // Arguments are read in order: what was handed over after what was written, so a sample between is not a backlog.
+        val report = g.sample(nowMs(), take.fileBytes, take.written, fragments, take.picturesEncoded, take.bytes)
+        val stall = g.stall
+        val shown = IsoStall.of(isoProblem)
+        if (stall != null && (report || (shown != null && shown != stall))) {
+            isoProblem = stall.problem
+            android.util.Log.w("LiveRig", "iso stalled reason=${stall.name.lowercase()} bytes=${take.fileBytes} written=${take.written} ${take.stats}")
+            if (report) onIsoStalled?.invoke(stall)
+            onChanged()
+        } else if (stall == null && shown != null) {
             isoProblem = if (g.pictureLost) "ISO video has gaps · the take is incomplete" else null
             onChanged()
         }
@@ -765,6 +772,7 @@ internal class LiveRig(
     private fun audioFailed(e: Exception) {
         if (failure == null) failure = SourceFailure.mic(e)
         runCatching { audio?.stop() }
+        iso?.micFailed() // after the stop: no block of the failed mic follows it
         aenc?.release(); aenc = null
         h.postDelayed(::startAudio, aRestart.failed(nowMs()))
     }
@@ -793,7 +801,7 @@ internal class LiveRig(
                     if (accepted) {
                         val opened = checkNotNull(take)
                         h.removeCallbacks(watchIsoRunnable)
-                        growth = IsoGrowth(nowMs(), recovering = isoProblem == writeProblem)
+                        growth = IsoGrowth(nowMs(), recovering = IsoStall.of(isoProblem))
                         iso = opened; isoGeneration = generation
                         h.postDelayed(watchIsoRunnable, 1_000)
                         isoRestart.started(nowMs())
@@ -841,9 +849,10 @@ internal class LiveRig(
         iso = null; growth = null
         isoGeneration = null
         // A fault can beat every watchdog tick. Alert once across retries, until a replacement writes to disk.
-        if (isoProblem != writeProblem) {
-            isoProblem = writeProblem
-            onIsoStalled?.invoke()
+        // It also takes over from a camera stall.
+        if (isoProblem != IsoStall.STORAGE.problem) {
+            isoProblem = IsoStall.STORAGE.problem
+            onIsoStalled?.invoke(IsoStall.STORAGE)
         }
         android.util.Log.w("LiveRig", "iso take faulted; opening a new take")
         val complete = closingTakes.begin()

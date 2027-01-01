@@ -24,12 +24,16 @@ internal data class OffScreenFacts(
     val qualityLowered: Boolean,
     /** Keep the Stop ISO action while the recorder opens, stalls or retries. */
     val isoUnavailable: Boolean = false,
+    /** The recorder is unavailable because the camera gives no picture ([IsoStall.CAMERA]), not because of storage. */
+    val isoNoPicture: Boolean = false,
 )
 
 /** Transitions that get their own alert. */
 internal enum class OffScreenEvent {
     LEFT_WHILE_LIVE, NOT_SENDING, RESTORED, MIC_TAKEN, MIC_BACK, CAMERA_BACK,
     OPERATOR_ENDED, TAKEN_OVER, STORAGE_FULL, QUALITY_LOWERED, ISO_STALLED,
+    /** The camera gives the recorder no picture; storage is not at fault. */
+    ISO_NO_PICTURE,
     /** The other person holds ([studio.conspect.cast.tv.live.session.PersonReason]); each has its own alert. */
     MEMBER_REMOVED, ROLE_CHANGED, ENGINE_UNLINKED, USER_STOPPED, ORGANISATION_ENDED, ACCOUNT_ENDED, REVOKED,
     /** A lease refused because another device holds the source: retried. */
@@ -64,10 +68,13 @@ internal enum class Text(val namesEngine: Boolean = false) {
     LIVE_TEXT_RECORDING_ONLY,
     LIVE_TITLE_ISO_UNAVAILABLE,
     LIVE_TEXT_ISO_UNAVAILABLE,
+    LIVE_TEXT_ISO_NO_PICTURE,
     LIVE_TEXT_RECORDING_MIC_IN_CALL,
     LIVE_ALERT_CAMERA_BACK,
     LIVE_ALERT_CAMERA_BACK_TEXT,
     LIVE_ALERT_ISO_STALLED,
+    LIVE_ALERT_ISO_NO_PICTURE,
+    LIVE_ALERT_ISO_NO_PICTURE_TEXT,
     LIVE_ALERT_MEMBER_REMOVED,
     LIVE_ALERT_ROLE_CHANGED,
     LIVE_ALERT_ENGINE_UNLINKED(namesEngine = true),
@@ -151,7 +158,7 @@ internal object NotificationModel {
             // Live is stopped: mute, call and quality text all speak of a picture being sent.
             f.sending == Sending.NOTHING_LIVE -> when {
                 !f.iso -> Text.LIVE_TEXT_ONLY_STOP_ENDS
-                f.isoUnavailable -> Text.LIVE_TEXT_ISO_UNAVAILABLE
+                f.isoUnavailable -> isoUnavailableText(f)
                 f.inCall && f.micWanted -> Text.LIVE_TEXT_RECORDING_MIC_IN_CALL
                 else -> Text.LIVE_TEXT_RECORDING_ONLY
             }
@@ -161,19 +168,22 @@ internal object NotificationModel {
             f.inCall -> Text.LIVE_TEXT_MIC_IN_CALL
             f.micWanted && f.muted -> Text.LIVE_TEXT_MIC_MUTED
             f.qualityLowered -> Text.LIVE_TEXT_QUALITY_LOWERED
-            f.iso && f.isoUnavailable -> Text.LIVE_TEXT_ISO_UNAVAILABLE
+            f.iso && f.isoUnavailable -> isoUnavailableText(f)
             f.iso -> Text.LIVE_TEXT_AND_RECORDING
             else -> Text.LIVE_TEXT_ONLY_STOP_ENDS
         }
         return title to text
     }
 
+    private fun isoUnavailableText(f: OffScreenFacts) =
+        if (f.isoNoPicture) Text.LIVE_TEXT_ISO_NO_PICTURE else Text.LIVE_TEXT_ISO_UNAVAILABLE
+
     /**
      * Whether [e] may be posted. Once live is stopped only what concerns the recording is said: its own faults, the
      * battery, and a call silencing a wanted mic. Quality steps change the live encoder only.
      */
     fun applies(e: OffScreenEvent, f: OffScreenFacts): Boolean = f.sending != Sending.NOTHING_LIVE || when (e) {
-        OffScreenEvent.ISO_STALLED, OffScreenEvent.STORAGE_FULL, OffScreenEvent.BATTERY_LOW -> f.iso
+        OffScreenEvent.ISO_STALLED, OffScreenEvent.ISO_NO_PICTURE, OffScreenEvent.STORAGE_FULL, OffScreenEvent.BATTERY_LOW -> f.iso
         OffScreenEvent.MIC_TAKEN, OffScreenEvent.MIC_BACK -> f.iso && f.micWanted
         else -> false
     }
@@ -186,6 +196,7 @@ internal object NotificationModel {
         OffScreenEvent.BATTERY_LOW -> line.copy(titleText = Text.LIVE_ALERT_BATTERY_LOW_RECORDING,
             bodyText = Text.LIVE_ALERT_BATTERY_LOW_RECORDING_TEXT)
         OffScreenEvent.ISO_STALLED -> line.copy(titleText = Text.LIVE_ALERT_ISO_STALLED_RECORDING)
+        OffScreenEvent.ISO_NO_PICTURE -> line // claims nothing about live
         OffScreenEvent.STORAGE_FULL -> line.copy(titleText = Text.LIVE_ALERT_STORAGE_FULL_RECORDING,
             bodyText = Text.LIVE_ALERT_STORAGE_FULL_RECORDING_TEXT)
         OffScreenEvent.MIC_TAKEN -> line.copy(bodyText = Text.LIVE_ALERT_MIC_TAKEN_RECORDING_TEXT)
@@ -221,6 +232,7 @@ internal object NotificationModel {
         OffScreenEvent.OTHER_DEVICE -> Line(Text.LIVE_ALERT_OTHER_DEVICE, Text.LIVE_ALERT_OTHER_DEVICE_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
         OffScreenEvent.STORAGE_FULL -> Line(Text.LIVE_ALERT_STORAGE_FULL, Text.LIVE_ALERT_STORAGE_FULL_TEXT, Priority.HIGH, Cue.HAPTIC)
         OffScreenEvent.ISO_STALLED -> Line(Text.LIVE_ALERT_ISO_STALLED, Text.LIVE_ALERT_ISO_STALLED_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
+        OffScreenEvent.ISO_NO_PICTURE -> Line(Text.LIVE_ALERT_ISO_NO_PICTURE, Text.LIVE_ALERT_ISO_NO_PICTURE_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
         OffScreenEvent.BATTERY_LOW -> Line(Text.LIVE_ALERT_BATTERY_LOW, Text.LIVE_ALERT_BATTERY_LOW_TEXT, Priority.HIGH, Cue.HAPTIC)
         OffScreenEvent.PICTURE_REFUSED -> Line(Text.LIVE_ALERT_PICTURE_REFUSED, Text.LIVE_ALERT_REFUSED_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
         OffScreenEvent.SOUND_REFUSED -> Line(Text.LIVE_ALERT_SOUND_REFUSED, Text.LIVE_ALERT_REFUSED_TEXT, Priority.HIGH, Cue.SOUND_AND_HAPTIC)
