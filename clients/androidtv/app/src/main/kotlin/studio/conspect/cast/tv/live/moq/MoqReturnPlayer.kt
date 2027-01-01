@@ -313,17 +313,18 @@ internal class MoqReturnPlayer(
         }
     }
 
-    private fun lost(f: LegFailure, from: Leg? = null) {
+    private fun lost(f: LegFailure, from: Leg? = null): Boolean {
         val (effects, state) = synchronized(lock) {
-            if (from != null && current !== from) return
+            if (from != null && current !== from) return false
             if (machine.state is LegState.Live) reconnects++
             machine.on(LegEvent.Lost(f, nowMs())) to machine.state
         }
         applyEffects(effects, state)
+        return true
     }
 
     private suspend fun dial(attempt: Int) {
-        val leg = try { open() } catch (e: LeaseRefused) { return lost(e.failure) } catch (e: Throwable) { return lost(classifyMoq(e)) }
+        val leg = try { open() } catch (e: LeaseRefused) { lost(e.failure); return } catch (e: Throwable) { lost(classifyMoq(e)); return }
         val accepted = synchronized(lock) {
             if ((machine.state as? LegState.Connecting)?.attempt != attempt || current != null) false else {
                 if (current == null) {
@@ -340,7 +341,8 @@ internal class MoqReturnPlayer(
         try {
             subscribe(leg, initial = true)
         } catch (e: Throwable) {
-            return lost(classifyMoq(e))
+            lost(classifyMoq(e), from = leg)
+            return
         }
         synchronized(lock) {
             if (machine.state.terminal || current !== leg) return
@@ -688,7 +690,10 @@ internal class MoqReturnPlayer(
             delay(500)
             val leg = synchronized(lock) { current } ?: return
             val idle = nowMs() - lastMediaMs
-            if (idle > stallMs) { lost(LegFailure.Stalled); return }
+            if (idle > stallMs) {
+                if (lost(LegFailure.Stalled, from = leg)) return
+                continue // Promotion raced the timeout; keep watching the replacement.
+            }
             val s = runCatching { leg.moq.session.stats() }.getOrNull()
             stats(PlayerStats(Transport.MOQ, videoRendered, videoDropped, renewals, reconnects, s?.rttUs?.toLong(), s?.estimatedRecvRateBps?.toLong()))
         }
