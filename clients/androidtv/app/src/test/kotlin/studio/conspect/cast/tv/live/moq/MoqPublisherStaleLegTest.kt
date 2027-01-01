@@ -1,0 +1,227 @@
+package studio.conspect.cast.tv.live.moq
+
+import android.app.Application
+import dev.moq.Moq
+import kotlinx.coroutines.CompletableDeferred
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import studio.conspect.cast.tv.live.session.EngineHttp
+import studio.conspect.cast.tv.live.session.EnginePublishLeases
+import studio.conspect.cast.tv.live.session.EngineResponse
+import studio.conspect.cast.tv.live.session.LegFailure
+import studio.conspect.cast.tv.live.session.LegState
+import studio.conspect.cast.tv.live.session.PersonReason
+import uniffi.moq.MoqBroadcastProducer
+import uniffi.moq.MoqClient
+import uniffi.moq.MoqConnectionStats
+import uniffi.moq.MoqMediaProducer
+import uniffi.moq.MoqOriginProducer
+import uniffi.moq.MoqRoute
+import uniffi.moq.MoqSession
+import uniffi.moq.MoqVideoInit
+import uniffi.moq.MoqVideoProperties
+import uniffi.moq.NoHandle
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/**
+ * The engine's status is read over blocking HTTP, which outlives the leg that asked. An answer about a leg that has been
+ * replaced must not touch its successor; the same answer about the live leg must still end it. No network, no MoQ library.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+class MoqPublisherStaleLegTest {
+    private class Session : MoqSession(NoHandle) {
+        val end = CompletableDeferred<Unit>()
+        override suspend fun closed() { end.await() }
+        override fun publish(): MoqOriginProducer = Origin()
+        override fun shutdown() = Unit
+        override fun stats(): MoqConnectionStats = throw IllegalStateException("none")
+    }
+    private class Client : MoqClient(NoHandle) { override fun cancel() = Unit }
+    private class Origin : MoqOriginProducer(NoHandle) {
+        override fun createBroadcast(path: String): MoqBroadcastProducer = Broadcast()
+    }
+    private class Broadcast : MoqBroadcastProducer(NoHandle) {
+        override fun publishVideo(init: MoqVideoInit): MoqMediaProducer = MoqMediaProducer(NoHandle)
+        override fun setVideoProperties(properties: MoqVideoProperties) = Unit
+        override fun announce(route: MoqRoute) = Unit
+        override fun finish() = Unit
+    }
+
+    /** One status read: it stays blocked until [answer] completes. */
+    private class Read(val lease: String) { val answer = CompletableFuture<String>() }
+
+    /** Lease n is "lease-n". Reads of a lease in [held] block; the others answer [WAITING]. */
+    private inner class Engine : EngineHttp {
+        val held: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+        val reads = CopyOnWriteArrayList<Read>()
+        private var leases = 0
+
+        @Synchronized private fun lease(): String {
+            val n = ++leases
+            return """{"lease_id":"lease-$n","generation":$n,"url":"https://engine.test/m?ticket=$n","broadcast":"$SOURCE",""" +
+                """"ticket_expires_in_ms":60000,"expires_in_ms":600000,"tracks":{"camera":true,"mic":false}}"""
+        }
+
+        override fun call(method: String, url: String, bearer: String?, body: String?, contentType: String): EngineResponse = when (method) {
+            "POST" -> EngineResponse(201, lease(), null)
+            "GET" -> {
+                val read = Read(url.substringAfterLast('/'))
+                if (read.lease !in held) read.answer.complete(WAITING)
+                reads += read
+                EngineResponse(200, read.answer.get(30, TimeUnit.SECONDS), null)
+            }
+            else -> EngineResponse(204, null, null)
+        }
+
+        fun of(lease: String) = reads.filter { it.lease == lease }
+    }
+
+    private val engine = Engine()
+    private val sessions = CopyOnWriteArrayList<Session>()
+    private val views = CopyOnWriteArrayList<PublishView>()
+    /** Runs inside the publisher at each timeline mark. */
+    @Volatile private var onMark: (String) -> Unit = {}
+    private val publisher = MoqPublisher(EnginePublishLeases(engine, "https://engine.test", SOURCE, { "token" }, CLOCK),
+        MoqTls(), wantVideo = true, wantAudio = false, videoHint = 320 to 180, audioConfig = { null }, quality = null,
+        requestKeyframe = {}, applyQuality = {}, onView = { views += it }, nowMs = CLOCK, timeline = { onMark(it) },
+        connect = { _, _ ->
+            val session = Session().also { sessions += it }
+            // The library's constructor is internal to its module.
+            Moq::class.java.getDeclaredConstructor(MoqSession::class.java, MoqClient::class.java)
+                .apply { isAccessible = true }.newInstance(session, Client())
+        })
+
+    @After fun end() {
+        publisher.stop()
+        engine.held.clear()
+        engine.reads.forEach { it.answer.complete(WAITING) }
+    }
+
+    private val latest: PublishView? get() = views.maxByOrNull { it.sequence }
+
+    private fun await(what: String, check: () -> Boolean) {
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (!check()) {
+            assertTrue("timed out waiting for $what; leg ${latest?.leg}", System.nanoTime() < end)
+            Thread.sleep(10)
+        }
+    }
+
+    private fun live(dials: Int) = await("leg $dials to be live") { sessions.size == dials && latest?.leg is LegState.Live }
+
+    /** Leg 1 is up and its first status poll is waiting for the engine. */
+    private fun firstLeg() {
+        engine.held += "lease-1"
+        publisher.start()
+        live(dials = 1)
+        await("the first poll") { engine.of("lease-1").size == 1 }
+    }
+
+    /** The network goes and comes back: leg 2 replaces leg 1, whose reads are still blocked. */
+    private fun replaceLeg() {
+        publisher.networkLost()
+        publisher.networkChanged()
+        live(dials = 2)
+    }
+
+    /** Leg 2 goes on being polled, a second later as well, and nothing else was dialled. */
+    private fun secondLegIsUntouched() {
+        val before = engine.of("lease-2").size
+        await("leg 2 to go on") { engine.of("lease-2").size >= before + 2 }
+        assertTrue("${latest?.leg}", latest?.leg is LegState.Live)
+        assertEquals(2, sessions.size)
+        assertEquals("only leg 1 was lost", 1L, publisher.redials)
+    }
+
+    @Test fun aCloseReasonThatArrivesAfterTheLegWasReplacedIsDropped() {
+        firstLeg()
+        // The poll stays blocked, so the next read is the one that asks why the connection closed.
+        sessions[0].end.completeExceptionally(IllegalStateException("closed"))
+        await("the close read") { engine.of("lease-1").size == 2 }
+        replaceLeg()
+        engine.of("lease-1")[1].answer.complete(TAKEN_OVER)
+        secondLegIsUntouched()
+    }
+
+    @Test fun aPolledEndThatArrivesAfterTheLegWasReplacedIsDropped() {
+        firstLeg()
+        replaceLeg()
+        engine.of("lease-1")[0].answer.complete(TAKEN_OVER)
+        secondLegIsUntouched()
+    }
+
+    @Test fun aReplacedLegsReceivingIsNotShownAsSending() {
+        firstLeg()
+        replaceLeg()
+        engine.of("lease-1")[0].answer.complete(RECEIVING)
+        secondLegIsUntouched()
+        assertFalse("the engine never said it receives leg 2", views.any { it.sending || it.tally == "program" })
+    }
+
+    /** Leg 1's loss is applied, then its thread is held up before it closes anything; leg 2 is live when it goes on. */
+    @Test fun aLateTeardownClosesItsOwnLegOnly() {
+        publisher.start()
+        live(dials = 1)
+        val applied = CountDownLatch(1)
+        val goOn = CountDownLatch(1)
+        onMark = { mark ->
+            if (mark.startsWith("lost:") && applied.count == 1L) { applied.countDown(); goOn.await(20, TimeUnit.SECONDS) }
+        }
+        try {
+            sessions[0].end.completeExceptionally(IllegalStateException("closed"))
+            assertTrue(applied.await(10, TimeUnit.SECONDS))
+            replaceLeg()
+        } finally {
+            goOn.countDown()
+        }
+        secondLegIsUntouched()
+    }
+
+    @Test fun theLiveLegsCloseReasonStillHoldsIt() {
+        firstLeg()
+        sessions[0].end.completeExceptionally(IllegalStateException("closed"))
+        await("the close read") { engine.of("lease-1").size == 2 }
+        engine.of("lease-1")[1].answer.complete(TAKEN_OVER)
+        await("the hold") { (latest?.leg as? LegState.Held)?.failure == LegFailure.PersonNeeded(PersonReason.TAKEN_OVER) }
+        assertEquals(1, sessions.size)
+        assertEquals(1L, publisher.redials)
+    }
+
+    @Test fun theLiveLegsPolledEndStillHoldsIt() {
+        firstLeg()
+        engine.of("lease-1")[0].answer.complete(TAKEN_OVER)
+        await("the hold") { (latest?.leg as? LegState.Held)?.failure == LegFailure.PersonNeeded(PersonReason.TAKEN_OVER) }
+    }
+
+    @Test fun theLiveLegsPlainCloseStillRedials() {
+        publisher.start()
+        live(dials = 1)
+        sessions[0].end.completeExceptionally(IllegalStateException("closed"))
+        live(dials = 2)
+        assertEquals(1L, publisher.redials)
+    }
+
+    @Test fun theLiveLegsReceivingIsStillSending() {
+        firstLeg()
+        engine.of("lease-1")[0].answer.complete(RECEIVING)
+        await("sending") { latest?.sending == true && latest?.tally == "program" }
+    }
+
+    private companion object {
+        const val SOURCE = "camera-1"
+        val CLOCK: () -> Long = { System.nanoTime() / 1_000_000 }
+        const val WAITING = """{"state":"waiting"}"""
+        const val RECEIVING = """{"state":"receiving","receiving":{"video":true,"audio":false},"tally":"program"}"""
+        const val TAKEN_OVER = """{"state":"ended","end_reason":"taken_over"}"""
+    }
+}

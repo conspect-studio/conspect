@@ -103,6 +103,8 @@ internal class MoqPublisher(
     /** Diagnostic redial timeline, every time (no URLs or tickets): "<name> <elapsed ms>" for lost:<kind>, retry:<ms>,
      *  dial, lease, dialled, announced, first-key. Splits a recovery into detection, backoff, lease, dial and key. */
     private val timeline: (String) -> Unit = {},
+    /** One connection per lease URL; a test gives its own. */
+    private val connect: suspend (String, MoqTls) -> Moq = { url, t -> dialMoq(url, t) },
 ) {
     private val stagesSeen = java.util.Collections.synchronizedSet(HashSet<String>())
     private fun reached(name: String) { if (stagesSeen.add(name)) stage(name) }
@@ -117,6 +119,7 @@ internal class MoqPublisher(
     private var leg: Leg? = null
     @Volatile private var videoOut: MoqMediaProducer? = null
     @Volatile private var audioOut: MoqMediaProducer? = null
+    /** The engine's view of [leg], never of an earlier one: written under [lock], by the leg it is about. */
     @Volatile private var status: IngestStatus? = null
     @Volatile private var lastQuality: QualityDecision? = quality?.initial()
     private var audioSinceCut = 0
@@ -292,11 +295,28 @@ internal class MoqPublisher(
 
     private fun mark(name: String) = timeline("$name ${nowMs()}")
 
-    private fun post(e: LegEvent) {
+    /**
+     * [from]: the leg [e] is about. The event is dropped when that leg is no longer the live one, decided in the same
+     * step that applies it. That step also takes the lost leg out, so the closing below, however late it runs, never
+     * reaches a leg installed since.
+     */
+    private fun post(e: LegEvent, from: Leg? = null) {
+        var terminal = false
+        var ended: Leg? = null
+        val effects = synchronized(lock) {
+            if (from != null && leg !== from) return
+            if (e is LegEvent.Lost && leg != null) redials++
+            machine.on(e).also {
+                terminal = machine.state.terminal
+                if (terminal || e is LegEvent.Lost) {
+                    ended = leg
+                    leg = null; status = null
+                    videoOut = null; audioOut = null
+                }
+            }
+        }
         if (e is LegEvent.Lost) mark("lost:${e.failure.javaClass.simpleName}")
-        val effects = synchronized(lock) { machine.on(e) }
-        val terminal = synchronized(lock) { machine.state.terminal }
-        if (terminal || e is LegEvent.Lost) teardown()
+        if (terminal || e is LegEvent.Lost) teardown(ended)
         view()
         for (fx in effects) when (fx) {
             is LegEffect.Dial -> scope.launch { dial() }
@@ -304,24 +324,18 @@ internal class MoqPublisher(
                 mark("retry:${fx.delayMs}"); delay(fx.delayMs)
                 // Offline: no dial loop; networkChanged redials from Reconnecting at once.
                 if (offline) { heldRetry = true; mark("retry-held-offline") } else post(LegEvent.RetryDue(fx.attempt)) }
-            LegEffect.Teardown -> teardown()
+            LegEffect.Teardown -> Unit // only Lost and Stop ask for it: done above
         }
         if (terminal) scope.launch { delay(2_000); scope.cancel() }
     }
 
-    private fun teardown() {
+    private fun teardown(old: Leg?) {
         settlePending(confirmed = false)
         cancelHedge("teardown")
-        val old = synchronized(lock) { leg.also { leg = null } }
-        videoOut = null; audioOut = null
-        status = null
         old?.close()
     }
 
-    private fun lost(f: LegFailure) {
-        if (synchronized(lock) { leg != null }) redials++
-        post(LegEvent.Lost(f, nowMs()))
-    }
+    private fun lost(f: LegFailure, from: Leg? = null) = post(LegEvent.Lost(f, nowMs()), from)
 
     private suspend fun dial() {
         mark("dial")
@@ -342,7 +356,7 @@ internal class MoqPublisher(
         val audio = wantAudio && (grant?.mic ?: true)
         if (!video && !audio) { runCatching { leases.release(lease) }; return lost(LegFailure.SessionAuth(403)) } // grant allows neither track: the supervisor gets a new grant
         if (!video && asc == null) { runCatching { leases.release(lease) }; return lost(LegFailure.Codec(LiveSupervisor.NO_AUDIO_CONFIG)) }
-        val moq = try { dialMoq(lease.url, tls) } catch (e: Throwable) {
+        val moq = try { connect(lease.url, tls) } catch (e: Throwable) {
             runCatching { leases.release(lease) }; return lost(classifyMoq(e))
         }
         install(lease, moq, video, audio, asc, switching = false)
@@ -370,7 +384,7 @@ internal class MoqPublisher(
             val accepted = synchronized(lock) {
                 if (switching) {
                     // Only over the stalled live leg it replaces (whose ingest session the claim just superseded).
-                    if (machine.state !is LegState.Live || leg == null) false else { old = leg; leg = l; true }
+                    if (machine.state !is LegState.Live || leg == null) false else { old = leg; leg = l; status = null; true }
                 } else if (machine.state !is LegState.Connecting || leg != null) false else { leg = l; true }
             }
             if (!accepted) { l.close(); return }
@@ -378,7 +392,6 @@ internal class MoqPublisher(
                 // The old leg's units written during the stall were never acknowledged.
                 settlePending(confirmed = false)
                 peerStalled = false
-                status = null
                 stallSwitches++
                 old?.close()
                 mark("switched")
@@ -499,7 +512,7 @@ internal class MoqPublisher(
         // Leg loss is the ordinary path from here: the machine redials (and uses no warm lease) if this fails.
         val lease = ready?.takeIf { leaseFresh(it) } ?: run { ready?.let { runCatching { leases.release(it) } }; null }
         if (lease == null) { lost(LegFailure.Network("no acknowledgements")); return }
-        val moq = try { dialMoq(lease.url, tls) } catch (e: Throwable) {
+        val moq = try { connect(lease.url, tls) } catch (e: Throwable) {
             runCatching { leases.release(lease) }; lost(LegFailure.Network("no acknowledgements")); return
         }
         if (synchronized(lock) { leg !== l }) { runCatching { moq.close() }; runCatching { leases.release(lease) }; return }
@@ -513,9 +526,10 @@ internal class MoqPublisher(
     private suspend fun watchClosed(l: Leg) {
         val failure = try { l.moq.session.closed(); null } catch (e: Throwable) { classifyMoq(e) }
         if (synchronized(lock) { leg !== l }) return
-        // One status read decides why it ended (taken over, revoked, expired, refused) before any redial.
+        // One status read decides why it ended (taken over, revoked, expired, refused) before any redial. It blocks and
+        // cancelling this job does not end it, so another leg may be live when it answers.
         val ended = (leases as? EnginePublishLeases)?.let { runCatching { it.status(l.lease) }.getOrNull() }
-        lost(ended?.endFailure() ?: failure ?: LegFailure.Network("closed"))
+        lost(ended?.endFailure() ?: failure ?: LegFailure.Network("closed"), from = l)
     }
 
     private suspend fun pollStatus(l: Leg) {
@@ -524,19 +538,24 @@ internal class MoqPublisher(
         while (synchronized(lock) { leg === l }) {
             val s = runCatching { src.status(l.lease) }.getOrNull()
             val rtt = runCatching { l.moq.session.stats().rttUs?.toLong()?.div(1000) }.getOrNull()
-            val rttChanged = rtt != null && (rttMs == null || kotlin.math.abs(rtt - rttMs!!) >= 5)
-            if (rtt != null) rttMs = rtt
-            if (s != null) {
-                misses = 0
-                val changed = s.receiving != status?.receiving || s.tally != status?.tally || s.video != status?.video || s.audio != status?.audio
-                status = s
-                if (s.receiving) reached("engine-receiving")
-                s.endFailure()?.let { if (it.hold != null) { lost(it); return } }
-                if (changed || rttChanged) view()
-            } else if (++misses == 3 && status?.receiving == true) {
-                status = status?.copy(state = "unknown") // stop claiming "Sending" without the engine's word
-                view()
+            // The read blocks: what it says counts only if [l] is still the live leg now that it has answered.
+            val show = synchronized(lock) {
+                if (leg !== l) return
+                val rttChanged = rtt != null && (rttMs == null || kotlin.math.abs(rtt - rttMs!!) >= 5)
+                if (rtt != null) rttMs = rtt
+                val was = status
+                if (s != null) {
+                    misses = 0
+                    status = s
+                    rttChanged || s.receiving != was?.receiving || s.tally != was?.tally || s.video != was?.video || s.audio != was?.audio
+                } else if (++misses == 3 && was?.receiving == true) {
+                    status = was.copy(state = "unknown") // stop claiming "Sending" without the engine's word
+                    true
+                } else false
             }
+            if (s?.receiving == true) reached("engine-receiving")
+            s?.endFailure()?.let { if (it.hold != null) { lost(it, from = l); return } }
+            if (show) view()
             delay(1_000)
         }
     }

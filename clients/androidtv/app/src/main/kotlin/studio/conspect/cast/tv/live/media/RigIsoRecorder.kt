@@ -540,7 +540,8 @@ internal class RigIsoRecorder(
         // A slow disk may need longer than the encoders: the queue is at most MAX_QUEUED bytes.
         closeThenReport(fileHandler, timeoutMs + 5_000, {
             val w = writer
-            val ok = w != null && videoSamples > 0 && runCatching { w.close() }.isSuccess
+            val closed = w != null && runCatching { w.close() }.isSuccess
+            val ok = closed && videoSamples > 0
             if (w != null) fragments = w.fragments
             writer = null
             ok && !failed && drained && audioWasDrained
