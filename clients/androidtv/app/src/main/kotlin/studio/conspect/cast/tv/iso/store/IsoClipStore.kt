@@ -149,7 +149,8 @@ class IsoClipStore(
             else -> return null
         }
         // A fragmented take that ended on a fault (encoder error, disk full) keeps every whole fragment.
-        if (status != Status.COMPLETE && source.length() > 0) runCatching { IsoFragments.truncateToFragments(source) }
+        // If repair hits a transient I/O error, keep the pending name for the next recovery attempt.
+        if (status != Status.COMPLETE && source.length() > 0) IsoFragments.truncateToFragments(source)
         val valid = source.length() > 0 && validator(source, source == mic)
         // Flush valid media on the I/O worker before making it playable or reclaiming inputs.
         // A reported sync error leaves the pending name for recovery, not an invalid clip.
@@ -175,10 +176,6 @@ class IsoClipStore(
             } else {
                 // A fragmented live take ended abruptly (kill, crash, flat battery): cut the torn tail back to its last
                 // whole fragment, then publish as RECOVERED. A plain MP4 is left as it is.
-                for (name in listOf(MIC, SILENT)) {
-                    val f = File(dir, name)
-                    if (f.regular()) runCatching { IsoFragments.truncateToFragments(f) }
-                }
                 publish(dir.name, Status.RECOVERED)
             }
         } catch (_: IOException) {
