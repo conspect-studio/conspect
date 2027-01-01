@@ -83,7 +83,11 @@ class TsContinuityDetector {
  * The held unit is bounded by [MAX_UNIT_BYTES]; an oversized unit is discarded through the next PES start so later
  * continuity loss cannot retract data that has already reached the extractor.
  */
-class TsIdrFilter(private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L }) {
+class TsIdrFilter(
+    /** Asked before a held unit is released: was anything lost since the last call that the continuity counter may hide? */
+    private val lostSinceLast: () -> Boolean = { false },
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
     private var lastRecoveryMs = Long.MIN_VALUE / 2
     private val detector = TsContinuityDetector()
     private var dropping = false
@@ -163,13 +167,16 @@ class TsIdrFilter(private val nowMs: () -> Long = { System.nanoTime() / 1_000_00
     }
 
     private fun packet(buf: ByteArray, i: Int, out: java.io.ByteArrayOutputStream) {
-        val gap = detector.packet(buf, i)
+        val videoKnown = detector.videoPid >= 0
+        var gap = detector.packet(buf, i)
         val pid = TsContinuityDetector.pidOf(buf, i)
         if (pid != detector.videoPid) {
             out.write(buf, i, TsContinuityDetector.PACKET)
             return
         }
         val pusi = (buf[i + 1].toInt() and 0x40) != 0
+        // The 4-bit counter shows no gap after 16 lost packets. Losses before the first unit have nothing to damage.
+        if (pusi && lostSinceLast() && videoKnown) gap = true
         if (gap) {
             // The unit in progress lost data: it is never released. Recovery starts (or restarts inside a candidate).
             if (!dropping) {

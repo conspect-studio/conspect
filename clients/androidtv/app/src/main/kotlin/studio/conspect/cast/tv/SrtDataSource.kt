@@ -86,9 +86,6 @@ class SrtDataSource(
 
     private var socket: SrtSocket? = null
     private var reader: SrtReader? = null
-    private val filter = TsIdrFilter()
-    private var lastDrops = 0
-    private var lastStatsAtMs = 0L
 
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
@@ -113,16 +110,11 @@ class SrtDataSource(
             throw IOException("srt connect failed: ${e.javaClass.simpleName}")
         }
         socket = s
-        filter.reset()
-        lastDrops = 0
-        lastStatsAtMs = 0
-        reader = SrtReader(SocketLink(s)) { buf, n ->
-            val before = filter.recoveries
-            val out = filter.process(buf, 0, n)
-            if (filter.recoveries != before) events.onLoss()
-            checkDrops(s)
-            out
-        }
+        val guard = SrtLossGuard(
+            drops = { s.bistats(false, true).pktRcvDropTotal },
+            onLoss = events::onLoss,
+        )
+        reader = SrtReader(SocketLink(s), guard::process)
         transferStarted(dataSpec)
         return C.LENGTH_UNSET.toLong()
     }
@@ -132,19 +124,6 @@ class SrtDataSource(
         val n = r.read(buffer, offset, length)
         if (n > 0) bytesTransferred(n)
         return if (n < 0) C.RESULT_END_OF_INPUT else n
-    }
-
-    private fun checkDrops(s: SrtSocket) {
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (now - lastStatsAtMs < STATS_EVERY_MS) return
-        lastStatsAtMs = now
-        try {
-            val drops = s.bistats(false, true).pktRcvDropTotal
-            if (drops > lastDrops && filter.resync()) events.onLoss() // merged into a recovery already counted
-            lastDrops = drops
-        } catch (e: Exception) {
-            // statistics are advisory
-        }
     }
 
     override fun getUri(): Uri = Uri.parse("srt://cast")
@@ -158,9 +137,5 @@ class SrtDataSource(
         } finally {
             if (r != null) transferEnded()
         }
-    }
-
-    companion object {
-        const val STATS_EVERY_MS = 250L
     }
 }
