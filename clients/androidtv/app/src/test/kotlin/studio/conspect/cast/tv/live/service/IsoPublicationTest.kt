@@ -12,6 +12,12 @@ import studio.conspect.cast.tv.live.media.hasTrailingPictureGap
 class IsoPublicationTest {
     @get:Rule val folder = TemporaryFolder()
 
+    @Test fun abandonedOpensAndFaultRetriesDoNotRepeatTheOperatorSaveAlert() {
+        repeat(12) { assertFalse(shouldAlertIsoSave(operatorStop = false, published = false)) }
+        assertFalse(shouldAlertIsoSave(operatorStop = true, published = true))
+        assertTrue(shouldAlertIsoSave(operatorStop = true, published = false))
+    }
+
     @Test fun trailingCameraLossUsesTheStopRequestNotTheEndOfDrain() {
         assertTrue(hasTrailingPictureGap(null, 5_000))
         assertTrue(hasTrailingPictureGap(4_000, 5_000))

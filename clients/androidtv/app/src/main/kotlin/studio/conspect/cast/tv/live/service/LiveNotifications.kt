@@ -40,7 +40,7 @@ internal object LiveNotifications {
             channels(context)
             val manager = context.getSystemService(NotificationManager::class.java)
             if (manager != null && manager.areNotificationsEnabled()) {
-                manager.notify(ID_ISO_SAVE_FAILURE, isoFailed(context, ISO_SAVE_FAILURE))
+                manager.notify(ID_ISO_SAVE_FAILURE, isoFailed(context, ISO_SAVE_FAILURE, onlyOnce = true))
             } else {
                 android.widget.Toast.makeText(context, ISO_SAVE_FAILURE, android.widget.Toast.LENGTH_LONG).show()
             }
@@ -139,6 +139,10 @@ internal object LiveNotifications {
     private fun builder(context: Context, channel: String): Notification.Builder =
         if (Build.VERSION.SDK_INT >= 26) Notification.Builder(context, channel)
         else @Suppress("DEPRECATION") Notification.Builder(context)
+
+    fun savingIso(context: Context): Notification = builder(context, CHANNEL_LIVE)
+        .setSmallIcon(R.drawable.ic_cast_inline).setContentTitle("Saving ISO")
+        .setOngoing(true).setOnlyAlertOnce(true).build()
 
     private fun service(context: Context, action: String, code: Int): PendingIntent =
         PendingIntent.getService(context, code, Intent(context, LiveService::class.java).setAction(action),
@@ -262,8 +266,10 @@ internal object LiveNotifications {
     }
 
     /** ISO alone failed; live may still be active, so never describe this as a failed live start. */
-    fun isoFailed(context: Context, why: String, title: Int = R.string.live_iso_failed_title): Notification =
+    fun isoFailed(context: Context, why: String, title: Int = R.string.live_iso_failed_title,
+        onlyOnce: Boolean = false): Notification =
         builder(context, CHANNEL_ALERT).setSmallIcon(R.drawable.ic_cast_inline)
+            .setOnlyAlertOnce(onlyOnce)
             .setContentTitle(context.getString(title)).setContentText(why)
             .setStyle(Notification.BigTextStyle().bigText(why))
             .setContentIntent(open(context, resume = false)).setAutoCancel(true)

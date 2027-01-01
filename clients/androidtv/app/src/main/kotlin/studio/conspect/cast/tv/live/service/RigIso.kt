@@ -75,9 +75,13 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
             "audio_out:${rec.audioSamples};file_drops:${rec.fileDrops};pcm_in:${rec.pcmIn};pcm_dropped:${rec.pcmDropped};" +
             "pcm_gap_max_ms:${rec.pcmGapMaxUs / 1000};aac_dropped:${rec.aacDropped}"
         override val soundLost: Boolean get() = rec.soundLost
-        override fun close(status: studio.conspect.cast.tv.iso.store.IsoClipStore.Status) = close(status) {}
+        // Abandoned reservations and fault retries already have their own lifecycle alerts.
+        override fun close(status: studio.conspect.cast.tv.iso.store.IsoClipStore.Status) = finishTake(status, null)
 
-        override fun close(status: studio.conspect.cast.tv.iso.store.IsoClipStore.Status, onPublished: (Boolean) -> Unit) {
+        override fun close(status: studio.conspect.cast.tv.iso.store.IsoClipStore.Status, onPublished: (Boolean) -> Unit) =
+            finishTake(status, onPublished)
+
+        private fun finishTake(status: studio.conspect.cast.tv.iso.store.IsoClipStore.Status, onPublished: ((Boolean) -> Unit)?) {
             val done = CountDownLatch(1)
             rec.finish { clean ->
                 // Only the file-thread acknowledgement permits publication. A timed-out waiter
@@ -88,8 +92,10 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
                 main.post {
                     controller.publishForRig(id, publishStatus) { result ->
                         val published = result.getOrNull() != null
-                        if (!published) LiveNotifications.reportIsoSaveFailure(context.applicationContext)
-                        try { onPublished(published) } finally { done.countDown() }
+                        if (shouldAlertIsoSave(onPublished != null, published)) {
+                            LiveNotifications.reportIsoSaveFailure(context.applicationContext)
+                        }
+                        try { onPublished?.invoke(published) } finally { done.countDown() }
                     }
                 }
             }

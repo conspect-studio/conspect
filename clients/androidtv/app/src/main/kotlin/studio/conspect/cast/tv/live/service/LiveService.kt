@@ -160,6 +160,17 @@ class LiveService : Service() {
 
     private val main = Handler(Looper.getMainLooper())
     private val controller = LiveController()
+    private val pendingSaves = IsoSaveLeases({ main.removeCallbacks(it) }, { controller.mode is LiveMode.Running }) {
+        releaseLocks()
+        stopSelfIfIdle()
+    }
+
+    private fun stopTake(active: LiveRig) {
+        val done = pendingSaves.begin()
+        // Bound the foreground lease if the disk hangs. Timeout never authorizes publication.
+        main.postDelayed(done, 30_000L)
+        active.stopIso { main.post(done) }
+    }
     private lateinit var store: LiveIntentStore
     private var terminalIsoFailure: LiveEffect.IsoFailure? = null
     private var wake: PowerManager.WakeLock? = null
@@ -253,7 +264,7 @@ class LiveService : Service() {
             // A sticky restart after the system killed us while live. Android 14+ does not allow camera or mic to be
             // reopened from here, so the persisted intent becomes "Broadcast interrupted, tap to resume".
             if (controller.mode == LiveMode.Idle) checkInterrupted(this, by = "sticky-restart")
-            stopSelf(startId)
+            if (!pendingSaves.active) stopSelf(startId)
             return START_NOT_STICKY
         }
         when (intent.action) {
@@ -268,7 +279,7 @@ class LiveService : Service() {
                     if (controller.mode !is LiveMode.Running) {
                         // The screen released its preview before queuing this start. No rig owns it now.
                         publish()
-                        stopSelf(startId)
+                        if (!pendingSaves.active) stopSelf(startId)
                     }
                 } else if (promise(parsed)) {
                     apply(controller.on(LiveEvent.UserStart(checkNotNull(parsed), SystemClock.elapsedRealtime())))
@@ -278,7 +289,7 @@ class LiveService : Service() {
                 // The notification routes through ShellActivity. A direct service start grants no capture consent.
                 // The debug promise probe still starts this action as a foreground service.
                 keepPromiseAndStop(null)
-                if (controller.mode !is LiveMode.Running) stopSelf(startId)
+                if (controller.mode !is LiveMode.Running && !pendingSaves.active) stopSelf(startId)
             }
             // The activity already opened preview. Never turn an interruption alert into capture consent.
             ACTION_LATE_TAP -> readLiveIntent("late tap")?.let { kept ->
@@ -327,6 +338,7 @@ class LiveService : Service() {
     }
 
     override fun onDestroy() {
+        pendingSaves.destroy()
         if (activeRig === rig) { activeRig = null; activeBroadcast = false }
         else if (rig == null && activeRig == null) activeBroadcast = false
         runCatching { getSystemService(android.hardware.display.DisplayManager::class.java)?.unregisterDisplayListener(displays) }
@@ -386,6 +398,17 @@ class LiveService : Service() {
         (controller.mode as? LiveMode.Running)?.let { r ->
             runCatching { foregroundOrThrow(r.intent) }
             android.util.Log.i("LiveService", "start ignored while live: ${why ?: "late tap"}")
+            return
+        }
+        if (pendingSaves.active) {
+            runCatching {
+                val saving = LiveNotifications.savingIso(this)
+                if (Build.VERSION.SDK_INT >= 29) startForeground(LiveNotifications.ID_LIVE, saving,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                else startForeground(LiveNotifications.ID_LIVE, saving)
+            }
+            if (why != null) getSystemService(NotificationManager::class.java)
+                ?.notify(LiveNotifications.ID_EVENT, LiveNotifications.notStarted(this, why))
             return
         }
         val n = LiveNotifications.notStarted(this, why ?: "")
@@ -528,7 +551,7 @@ class LiveService : Service() {
                 rig?.start(fx.intent); watchNetwork(); heartbeat(); monitor(); watchShutdown(true)
             }
             LiveEffect.StopLive -> { rig?.stopLive(); unwatchNetwork(); retireLiveAlert() }
-            LiveEffect.StopIso -> rig?.stopIso()
+            LiveEffect.StopIso -> (rig as? LiveRig)?.let { stopTake(it) } ?: rig?.stopIso()
             is LiveEffect.IsoFailure -> {
                 android.util.Log.w("LiveService", "ISO failed: ${fx.reason}")
                 if (!fx.terminal && controller.mode is LiveMode.Running) {
@@ -558,7 +581,9 @@ class LiveService : Service() {
                 ?.notify(LiveNotifications.ID_ALERT, LiveNotifications.interrupted(this, isoOnly = fx.isoOnly))
             LiveEffect.CancelInterrupted -> getSystemService(NotificationManager::class.java)?.cancel(LiveNotifications.ID_ALERT)
             LiveEffect.Locks -> acquireLocks()
-            LiveEffect.ReleaseLocks -> releaseLocks()
+            LiveEffect.ReleaseLocks -> if (!pendingSaves.active) releaseLocks() else {
+                wifi?.let { if (it.isHeld) it.release() }; wifi = null
+            }
             LiveEffect.Notify -> notifyLive()
             // Audible channel: nothing can send until they sign in. Tap: sign in, then straight back to live.
             is LiveEffect.SignInAlert -> getSystemService(NotificationManager::class.java)?.let { nm ->
@@ -571,14 +596,17 @@ class LiveService : Service() {
                 rig = null
                 if (activeRig === stoppedRig) activeRig = null
                 stoppedRig?.release()
-                if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
+                if (pendingSaves.active) runCatching {
+                    getSystemService(NotificationManager::class.java)?.notify(
+                        LiveNotifications.ID_LIVE, LiveNotifications.savingIso(this))
+                }
                 terminalIsoFailure?.also { failure ->
                     terminalIsoFailure = null
                     lastEvent = null
                     getSystemService(NotificationManager::class.java)?.notify(
                         LiveNotifications.ID_EVENT, LiveNotifications.isoFailed(this, failure))
                 }
-                stopSelf()
+                stopSelfIfIdle()
             }
         }
         publish()
@@ -720,7 +748,7 @@ class LiveService : Service() {
     }
 
     private fun stopSelfIfIdle() {
-        if (controller.mode is LiveMode.Running) return
+        if (controller.mode is LiveMode.Running || pendingSaves.active) return
         if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

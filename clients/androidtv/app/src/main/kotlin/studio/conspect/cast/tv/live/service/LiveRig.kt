@@ -201,7 +201,10 @@ internal class LiveRig(
     }
 
     /** One camera/encoder teardown policy for user stop and storage stop; never touch supervisor ownership. */
-    private fun stopIsoForTake(take: IsoTake?, status: IsoClipStore.Status) {
+    // Low storage can detach the take before the controller's StopIso reaches this handler.
+    private val closingTakes = java.util.concurrent.ConcurrentHashMap.newKeySet<java.util.concurrent.CompletableFuture<Unit>>()
+
+    private fun stopIsoForTake(take: IsoTake?, status: IsoClipStore.Status, saved: () -> Unit = {}) {
         isoWantedIntent = null
         isoThen = null
         isoOpenFailed = null
@@ -211,6 +214,7 @@ internal class LiveRig(
         isoFaultRetry.cancel()
         h.removeCallbacks(watchIsoRunnable)
         if (take == null) {
+            java.util.concurrent.CompletableFuture.allOf(*closingTakes.toTypedArray()).thenRun { saved() }
             if (publisher != null && liveVideoWanted()) startVideo()
             else if (publisher == null) stopAll()
             else stopCamera()
@@ -220,8 +224,14 @@ internal class LiveRig(
         val finalStatus = if (growth?.pictureLost == true) IsoClipStore.Status.INTERRUPTED else status
         iso = null
         growth = null
+        val closing = java.util.concurrent.CompletableFuture<Unit>()
+        closingTakes.add(closing)
+        val outstanding = java.util.concurrent.CompletableFuture.allOf(*closingTakes.toTypedArray())
+        outstanding.thenRun { saved() }
         Thread({
             take.close(finalStatus) { published ->
+                closing.complete(Unit)
+                closingTakes.remove(closing)
                 h.post {
                     if (!published && iso == null && !isoLifecycle.wanted) {
                         isoProblem = LiveNotifications.ISO_SAVE_FAILURE
@@ -1066,11 +1076,15 @@ internal class LiveRig(
     }
 
     /** Closes the ISO file (moov written) and publishes it; live, if still sending, is untouched. */
-    override fun stopIso() = h.post {
+    override fun stopIso() = stopIso {}
+
+    fun stopIso(saved: () -> Unit) {
+        if (!h.post {
         // Failure also emits StopIso to reconcile the controller; keep its reason once the rig has stopped the take.
         if (isoLifecycle.wanted) isoProblem = null
-        stopIsoForTake(iso, IsoClipStore.Status.COMPLETE)
-    }.let {}
+            stopIsoForTake(iso, IsoClipStore.Status.COMPLETE, saved)
+        }) saved()
+    }
 
     override fun release() {
         // A release while recording (the service is going away) closes the file as interrupted, never abandoned open.
