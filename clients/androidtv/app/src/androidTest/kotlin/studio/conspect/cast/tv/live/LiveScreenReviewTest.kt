@@ -70,6 +70,13 @@ class LiveScreenReviewTest {
                     }
                     instrumentation.waitForIdleSync()
                     instrumentation.uiAutomation.waitForIdle(300, 5_000)
+                    val focusDeadline = SystemClock.elapsedRealtime() + 12_000
+                    var focused = false
+                    do {
+                        scenario.onActivity { focused = it.hasWindowFocus() }
+                        if (focused) break
+                        SystemClock.sleep(100)
+                    } while (SystemClock.elapsedRealtime() < focusDeadline)
                     checkVisible()
                     // View layout can become idle before the emulator presents the first frame.
                     SystemClock.sleep(850)
@@ -113,7 +120,7 @@ class LiveScreenReviewTest {
         val height = view.height - view.compoundPaddingTop - view.compoundPaddingBottom
         return layout.lineCount > 0 && layout.height <= height &&
             layout.getLineEnd(layout.lineCount - 1) == view.text.length &&
-            (0 until layout.lineCount).all { layout.getEllipsisCount(it) == 0 && layout.getLineWidth(it) <= width + 1 }
+            (0 until layout.lineCount).all { layout.getEllipsisCount(it) == 0 && layout.getLineMax(it) <= width + 1 }
     }
 
     private fun fullyVisible(view: View): Boolean {
