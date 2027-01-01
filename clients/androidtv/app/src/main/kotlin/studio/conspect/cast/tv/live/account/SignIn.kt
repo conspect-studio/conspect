@@ -69,7 +69,7 @@ internal class SignIn(
             // by never stating more days than the server could allow (now is ≥ auth_time).
             return Result.SignedIn(t.withSubject(subject).withFirstAuth(IdToken.authTimeMs(r.body) ?: nowMs()))
         }
-        if (r.status >= 500) return Result.Unreachable
+        if (r.status == 0 || r.status >= 500) return Result.Unreachable
         val error = r.body?.let { runCatching { JSONObject(it).optString("error") }.getOrNull() }?.takeIf { it.isNotEmpty() }
         return Result.Refused(error ?: "http_${r.status}")
     }

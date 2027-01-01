@@ -132,6 +132,7 @@ class SignInTest {
     @Test fun offlineAndServerErrorsAreRetryableAndInvalidGrantIsNot() {
         for ((answer, expect) in listOf<Pair<EngineResponse?, SignIn.Result>>(
             null to SignIn.Result.Unreachable,
+            EngineResponse(0, null, null) to SignIn.Result.Unreachable,
             EngineResponse(503, null, null) to SignIn.Result.Unreachable,
             EngineResponse(400, """{"error":"invalid_grant"}""", null) to SignIn.Result.Refused("invalid_grant"))) {
             val s = SignIn(Http(ArrayDeque(listOf(answer))), file())
