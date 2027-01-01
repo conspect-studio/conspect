@@ -22,6 +22,9 @@ internal class HoldButton(context: Context, private val ringColor: Int, private 
     companion object { const val HOLD_MS = 1_200L }
 
     private var downAt = 0L
+    val holding: Boolean get() = downAt != 0L
+    /** A landscape reflow can wait until this gesture completes or is cancelled. */
+    var afterHold: (() -> Unit)? = null
     private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = ringColor }
     private val track = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = 0x55ffffff }
     private val square = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xffedf1f7.toInt() }
@@ -44,14 +47,19 @@ internal class HoldButton(context: Context, private val ringColor: Int, private 
     private val tick = object : Runnable {
         override fun run() {
             if (downAt == 0L) return
-            if (SystemClock.uptimeMillis() - downAt >= HOLD_MS) { downAt = 0; invalidate(); onHeld(); return }
+            if (SystemClock.uptimeMillis() - downAt >= HOLD_MS) { cancelHold(); onHeld(); return }
             invalidate(); postOnAnimation(this)
         }
     }
 
     private fun press() { cancelHold(); downAt = SystemClock.uptimeMillis(); postOnAnimation(tick) }
 
-    fun cancelHold() { downAt = 0; removeCallbacks(tick); invalidate() }
+    fun cancelHold() {
+        downAt = 0
+        removeCallbacks(tick)
+        invalidate()
+        afterHold?.also { afterHold = null; it() }
+    }
 
     override fun onDetachedFromWindow() {
         cancelHold()

@@ -75,6 +75,8 @@ internal data class ScreenFacts(
     /** The running service still owns an ISO take, including while opening, retrying, or stalled. */
     val isoWanted: Boolean = iso,
     val interruptionPreview: Boolean = false,
+    /** Pre-live selection only: no take exists yet, and Go live must remain available. */
+    val recordIsoOnStart: Boolean = false,
 )
 
 /** Board r4-04/r4-05 icons; each is a drawn vector (res/drawable), never a font glyph or emoji. */
@@ -227,7 +229,9 @@ internal object LiveScreenModel {
                     else "ISO off · cannot start while live")
             else if (!cameraOk) Button(Slot.RECORD_ISO, "ISO off", enabled = false, icon = Icon.RECORD,
                 spokenLabel = "ISO off · requires the camera")
-            else Button(Slot.RECORD_ISO, "Record ISO", icon = Icon.RECORD),
+            else Button(Slot.RECORD_ISO, if (f.recordIsoOnStart) "ISO on" else "Record ISO", icon = Icon.RECORD,
+                active = f.recordIsoOnStart, spokenLabel = if (f.recordIsoOnStart) "Record ISO on · tap to turn off"
+                    else "Record ISO off · tap to turn on"),
             Button(Slot.MIC, when {
                 !f.micWanted -> "Mic off"
                 f.inCall -> "Mic in call"

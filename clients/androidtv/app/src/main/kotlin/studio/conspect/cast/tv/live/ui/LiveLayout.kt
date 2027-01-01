@@ -128,7 +128,7 @@ internal object LiveLayout {
         return before + listOf(listOf(mid)) + after
     }
 
-    /** The side panel's width: what the picture (16:9 at full height) leaves, at least [minDp], at most 42 %. */
+    /** Limit the width left by a full-height 16:9 picture to 42 % of the screen, then enforce [minDp]. */
     fun sideWidthDp(screenWdp: Int, screenHdp: Int, minDp: Int): Int {
         val left = screenWdp - screenHdp * 16 / 9
         return maxOf(minDp, minOf(left, screenWdp * 42 / 100))

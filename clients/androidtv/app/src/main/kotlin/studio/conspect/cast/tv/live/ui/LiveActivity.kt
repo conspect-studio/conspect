@@ -165,7 +165,7 @@ class LiveActivity : Activity() {
     private val side: Boolean get() = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
     private fun sideWidthDp(): Int {
         val c = resources.configuration
-        // Large text needs a wider panel for whole labels (run 775f24d0, font 2.0); sideWidthDp caps it at 42 %.
+        // Large text needs a wider panel for whole labels. The minimum takes priority over the 42 % width limit.
         return LiveLayout.sideWidthDp(c.screenWidthDp, c.screenHeightDp, (200 * c.fontScale.coerceAtMost(2f)).roundToInt())
     }
 
@@ -643,6 +643,7 @@ class LiveActivity : Activity() {
             // REC only while the rig's file is really being written (a take that could not start shows no timer).
             muted = c?.muted == true, inCall = c?.inCall == true, iso = r?.iso == true && rig?.isoRecording == true,
             isoWanted = r?.iso == true,
+            recordIsoOnStart = r == null && wantIso,
             returnOn = r?.intent?.returnOn ?: returnOn, readiness = readinessRows, ended = if (r == null) ended else null,
             fontScale = resources.configuration.fontScale, cameraProblem = problem, rttMs = rig?.rttMs,
             sinceMs = r?.sinceMs, nowMs = android.os.SystemClock.elapsedRealtime(), tally = rig?.tally ?: "unknown",
@@ -744,7 +745,7 @@ class LiveActivity : Activity() {
         noPicture.visibility = if (why != null) View.VISIBLE else View.GONE
         noPicture.text = why
         // ISO: format and time left while choosing or recording (board r4-04).
-        val isoShown = if (fixture != null) f.isoWanted else wantIso || f.iso || (service?.state()?.mode as? LiveMode.Running)?.iso == true
+        val isoShown = f.isoWanted || f.recordIsoOnStart
         isoInfo.visibility = if (isoShown && s.noPicture == null) View.VISIBLE else View.GONE
         if (isoShown) isoInfo.text = isoLine(f.micWanted, fixture != null)
         // The sign-in chain ends 30 days after sign-in (server rule): said in the last days, never a stop.
@@ -824,10 +825,25 @@ class LiveActivity : Activity() {
             else ((resources.displayMetrics.widthPixels / density - 24) / buttons.size).toInt()
         val heightDp = if (!side) 0 else if (slots.height > 0) (slots.height / density).toInt()
             else resources.configuration.screenHeightDp - 140
-        val controls = Controls(buttons, broadcastTarget(), side, widthDp, heightDp, density, resources.configuration.fontScale)
+        var controls = Controls(buttons, broadcastTarget(), side, widthDp, heightDp, density, resources.configuration.fontScale)
         // A status-only update must not detach the control midway through a hold.
         val previous = renderedControls
         if (previous == controls) return
+        // A status line can wrap or disappear in landscape. Keep the old row plan only while an
+        // unchanged Stop is pressed. Refresh sibling cells now and recompute from current facts on release.
+        if (side && previous != null && previous.heightDp != heightDp && previous.buttons.size == buttons.size &&
+            previous.copy(buttons = buttons, heightDp = heightDp) == controls) {
+            val pressed = shownCells.mapNotNull { (i, cell) ->
+                (cell.control as? HoldButton)?.takeIf { it.holding && previous.buttons[i] == buttons[i] }
+            }
+            if (pressed.isNotEmpty()) {
+                for (button in pressed) button.afterHold = {
+                    root.post { if (resumed && !isDestroyed && !isFinishing) render() }
+                }
+                controls = controls.copy(heightDp = previous.heightDp)
+                if (previous == controls) return
+            }
+        }
         if (previous?.target != controls.target) {
             stopConfirmation?.dismiss()
             stopConfirmation = null
@@ -854,7 +870,7 @@ class LiveActivity : Activity() {
                 val p = android.graphics.Paint().apply { textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 13f, resources.displayMetrics); isFakeBoldText = true }
                 kotlin.math.ceil(p.fontMetrics.let { it.descent - it.ascent } / density).toInt()
             }
-            val plan = LiveLayout.sidePlan(heightDp, widthDp, buttons.size, labelLineDp = lineDp)
+            val plan = LiveLayout.sidePlan(controls.heightDp, widthDp, buttons.size, labelLineDp = lineDp)
             // More than one column: the label goes under its box on ONE line (a beside label would get ~20 dp). Run
             // 775f24d0, font 2.0: two-line labels under 48 dp boxes were cut in half, Stop's included. The plan keeps
             // the label's line height in each row; if less is left, the label's text shrinks to fit it.
@@ -985,6 +1001,7 @@ class LiveActivity : Activity() {
         } else LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
             isClickable = b.enabled; isFocusable = b.enabled; isEnabled = b.enabled
+            if (b.slot == Slot.RECORD_ISO) isSelected = b.active
             contentDescription = b.spokenLabel + if (!b.enabled) ", unavailable" else ""
             val fill = when { b.primary && b.enabled -> BLUE; b.primary -> CONTROL; b.amber -> 0x33ffc05b; else -> CONTROL }
             val ring = when { b.primary && b.enabled -> BLUE; !b.enabled -> CONTROL_LINE; b.amber -> AMBER; b.active -> WHITE; else -> CONTROL_LINE }

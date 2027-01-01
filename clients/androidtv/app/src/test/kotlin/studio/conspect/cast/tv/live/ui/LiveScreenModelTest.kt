@@ -14,6 +14,23 @@ class LiveScreenModelTest {
 
     private fun slot(s: Screen, slot: Slot) = s.buttons.single { it.slot == slot }
 
+    @Test fun preLiveIsoSelectionIsNotAnOpenTake() {
+        val off = slot(LiveScreenModel.screen(idle), Slot.RECORD_ISO)
+        assertFalse(off.active)
+        assertTrue(off.spokenLabel.contains("off"))
+        val armed = LiveScreenModel.screen(idle.copy(recordIsoOnStart = true))
+        val on = slot(armed, Slot.RECORD_ISO)
+        assertTrue(on.active && on.enabled && !on.hold)
+        assertNotEquals(off.label, on.label)
+        assertTrue(on.spokenLabel.startsWith("Record ISO on"))
+        assertTrue(slot(armed, Slot.GO_LIVE).enabled)
+        assertTrue(slot(armed, Slot.MIC).enabled)
+        assertTrue(slot(armed, Slot.SWITCH).enabled)
+        assertFalse(armed.buttons.any { it.slot == Slot.STOP_ISO })
+        val unavailable = slot(LiveScreenModel.screen(idle.copy(recordIsoOnStart = true, camera = false)), Slot.RECORD_ISO)
+        assertFalse(unavailable.enabled || unavailable.active)
+    }
+
     @Test fun heldLiveShowsSignInUntilTheRequirementClears() {
         val held = idle.copy(phase = LivePhase.NOT_SENDING, signInNeeded = true)
         val screen = LiveScreenModel.screen(held)

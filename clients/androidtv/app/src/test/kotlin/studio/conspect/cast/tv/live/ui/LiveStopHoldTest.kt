@@ -30,7 +30,12 @@ import java.util.concurrent.TimeUnit
 @Config(sdk = [35])
 @LooperMode(LooperMode.Mode.PAUSED)
 class LiveStopHoldTest {
-    @Test fun statusAndSiblingChangesPreserveHoldButPauseAndReplacementPreventAStop() {
+    @Test fun statusAndSiblingChangesPreserveHoldButPauseAndReplacementPreventAStop() = exerciseHold(false)
+
+    @Test @Config(sdk = [35], qualifiers = "land")
+    fun landscapeHeightChangeWaitsForReleaseOrCompletion() = exerciseHold(true)
+
+    private fun exerciseHold(changeHeight: Boolean) {
         val serviceLife = Robolectric.buildService(LiveService::class.java).create()
         val screenIntent = Intent(RuntimeEnvironment.getApplication(), LiveActivity::class.java)
             .putExtra(LiveActivity.EXTRA_INTERRUPTED, true) // Never open the pre-live camera in this test.
@@ -51,9 +56,31 @@ class LiveStopHoldTest {
         try {
             service.observe(observer)
             main.idle()
-            val stop = checkNotNull(findStop(activity.findViewById(android.R.id.content)))
-            assertTrue(stop.isAttachedToWindow)
+            val initialStop = checkNotNull(findStop(activity.findViewById(android.R.id.content)))
+            assertTrue(initialStop.isAttachedToWindow)
 
+            // Reproduce the side panel's remaining height after a status line wraps. Dispatch the
+            // publish synchronously, before the next Android layout pass can restore the measured bounds.
+            fun shrinkPanel() {
+                val slots = LiveActivity::class.java.getDeclaredField("slots").apply { isAccessible = true }.get(activity) as View
+                val height = (155 * activity.resources.displayMetrics.density).toInt()
+                val changed = if (slots.height == height) height * 2 else height
+                slots.layout(slots.left, slots.top, slots.right, slots.top + changed)
+            }
+
+            if (changeHeight) {
+                press(initialStop)
+                shrinkPanel()
+                observer(state)
+                assertSame(initialStop, findStop(activity.findViewById(android.R.id.content)))
+                val now = SystemClock.uptimeMillis()
+                val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 1f, 1f, 0)
+                try { initialStop.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
+                main.idle()
+                assertNotSame(initialStop, findStop(activity.findViewById(android.R.id.content)))
+                assertTrue((state.mode as? LiveMode.Running)?.live == true)
+            }
+            val stop = checkNotNull(findStop(activity.findViewById(android.R.id.content)))
             press(stop)
             main.idleFor(500, TimeUnit.MILLISECONDS)
             // The publisher now reports a prior send, so the status changes from Connecting to Not sending.
@@ -85,6 +112,7 @@ class LiveStopHoldTest {
             val root = activity.findViewById<ViewGroup>(android.R.id.content)
             val mic = checkNotNull(findMic(root))
             state.on(LiveEvent.ToggleMute)
+            if (changeHeight) shrinkPanel()
             observer(state)
             assertTrue(state.muted)
             val mutedMic = checkNotNull(findMic(root))
