@@ -752,7 +752,8 @@ def playback_captures(device: Device, out: pathlib.Path, test_apk: pathlib.Path,
             "feed": "scripts/fixtures/hls: ffmpeg lavfi test pattern and tones, 1 video, 2 audio (eng, spa), 2 WebVTT; the "
                     "enlarged-text stage adds 5 test-only copies of the English subtitle playlist (playback_fixture.EXTRA_SUBTITLES) "
                     "to overflow the menu, Spanish staying last; "
-                    "served over TLS through adb reverse; token random per run, never recorded",
+                    "served over TLS through adb reverse; token random per run, never recorded. "
+                    "Playlist request counts include the instrumentation master.m3u8 health check.",
             "feed_file_sha256": feed.digests(),
             "feed_requests": dict(sorted(feed.counts.items())),
             "screenshots": shots,
