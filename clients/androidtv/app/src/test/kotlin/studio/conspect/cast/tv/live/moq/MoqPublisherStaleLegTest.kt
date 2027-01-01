@@ -33,6 +33,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * The engine's status is read over blocking HTTP, which outlives the leg that asked. An answer about a leg that has been
@@ -45,13 +46,16 @@ class MoqPublisherStaleLegTest {
         val end = CompletableDeferred<Unit>()
         val broadcast = Broadcast()
         @Volatile var noReplies = false
-        private var sent = 0uL
+        @Volatile var repliesResume = false
+        private val received = AtomicLong()
+        private val sent = AtomicLong()
         override suspend fun closed() { end.await() }
         override fun publish(): MoqOriginProducer = Origin(broadcast)
         override fun shutdown() = Unit
         override fun stats(): MoqConnectionStats {
             check(noReplies)
-            return MoqConnectionStats(null, null, null, null, null, null, ++sent, 0uL, null)
+            val replies = if (repliesResume) received.incrementAndGet().toULong() else 0uL
+            return MoqConnectionStats(null, null, null, null, null, null, sent.incrementAndGet().toULong(), replies, null)
         }
     }
     private class Client : MoqClient(NoHandle) { override fun cancel() = Unit }
@@ -78,10 +82,13 @@ class MoqPublisherStaleLegTest {
     private inner class Engine : EngineHttp {
         val held: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
         val reads = CopyOnWriteArrayList<Read>()
+        val releases = CopyOnWriteArrayList<String>()
+        @Volatile var beforeLeaseReply: (Int) -> Unit = {}
         private var leases = 0
 
-        @Synchronized private fun lease(): String {
-            val n = ++leases
+        private fun lease(): String {
+            val n = synchronized(this) { ++leases }
+            beforeLeaseReply(n)
             return """{"lease_id":"lease-$n","generation":$n,"url":"https://engine.test/m?ticket=$n","broadcast":"$SOURCE",""" +
                 """"ticket_expires_in_ms":60000,"expires_in_ms":600000,"tracks":{"camera":true,"mic":false}}"""
         }
@@ -93,6 +100,10 @@ class MoqPublisherStaleLegTest {
                 if (read.lease !in held) read.answer.complete(WAITING)
                 reads += read
                 EngineResponse(200, read.answer.get(30, TimeUnit.SECONDS), null)
+            }
+            "DELETE" -> {
+                releases += url.substringAfterLast('/')
+                EngineResponse(204, null, null)
             }
             else -> EngineResponse(204, null, null)
         }
@@ -192,6 +203,31 @@ class MoqPublisherStaleLegTest {
         assertEquals(1L, publisher.stallSwitches)
         assertEquals(listOf("old", "new"), writes.toList())
         assertEquals(1L, publisher.droppedBeforeKey)
+        assertEquals(0L, publisher.redials)
+    }
+
+    @Test fun aWarmLeaseThatReturnsAfterAckRecoveryIsReleasedWithoutADial() {
+        firstLeg()
+        val acquiring = CountDownLatch(1)
+        val finishAcquiring = CountDownLatch(1)
+        engine.beforeLeaseReply = { n ->
+            if (n == 2) {
+                acquiring.countDown()
+                check(finishAcquiring.await(20, TimeUnit.SECONDS))
+            }
+        }
+        val first = sessions[0]
+        first.noReplies = true
+        try {
+            assertTrue(acquiring.await(10, TimeUnit.SECONDS))
+            first.repliesResume = true
+            await("the stall to recover") { publisher.stallsRecovered == 1L && latest?.stalled == false }
+        } finally {
+            finishAcquiring.countDown()
+        }
+        await("the late lease to be released") { "lease-2?generation=2" in engine.releases }
+        assertEquals(listOf("lease-2?generation=2"), engine.releases.toList())
+        assertEquals(1, sessions.size)
         assertEquals(0L, publisher.redials)
     }
 

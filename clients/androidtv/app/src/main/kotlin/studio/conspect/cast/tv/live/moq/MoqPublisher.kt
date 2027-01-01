@@ -178,6 +178,7 @@ internal class MoqPublisher(
         val lease: Lease, val moq: Moq, val broadcast: MoqBroadcastProducer,
         val videoOut: MoqMediaProducer?, val audioOut: MoqMediaProducer?, val audio: Boolean, val asc: ByteArray?,
     ) {
+        var hedge: Hedge? = null // under lock
         // A write can fail as soon as this leg is visible. close() must see every job even before start().
         val jobs = listOfNotNull(
             scope.launch(start = CoroutineStart.LAZY) { watchClosed(this@Leg) },
@@ -340,7 +341,7 @@ internal class MoqPublisher(
 
     private fun teardown(old: Leg?) {
         settlePending(confirmed = false)
-        cancelHedge("teardown")
+        if (old != null) dropWarmLease(old, "teardown")
         old?.close()
     }
 
@@ -426,7 +427,6 @@ internal class MoqPublisher(
 
     /** The screen's truth: the live leg is kept, but nothing came back for [AckWatch.SILENT_MS]. */
     @Volatile private var peerStalled = false
-    @Volatile private var hedge: Job? = null
     /** Stalls seen, stalls that recovered on the same connection, and switches to a new leg after a long stall. */
     @Volatile var stalls = 0L
         private set
@@ -475,11 +475,12 @@ internal class MoqPublisher(
                 StallPolicy.Action.CONFIRM -> { mark("ack-steps:${w.recent.joinToString(";")}"); settlePending(confirmed = true) }
                 StallPolicy.Action.RECOVER -> {
                     settlePending(confirmed = true)
-                    peerStalled = false; stalledAt = -1; stallsRecovered++; mark("stall-recovered"); dropWarmLease(); view()
+                    dropWarmLease(l)
+                    peerStalled = false; stalledAt = -1; stallsRecovered++; mark("stall-recovered"); view()
                 }
                 StallPolicy.Action.HOLD_UNCONFIRMED -> { peerSilent = true; mark("silent") }
                 StallPolicy.Action.STALL -> {
-                    peerStalled = true; stalledAt = now; stalls++; mark("stalled"); mark("ack-steps:${w.recent.joinToString(";")}"); view(); warmLease()
+                    peerStalled = true; stalledAt = now; stalls++; mark("stalled"); mark("ack-steps:${w.recent.joinToString(";")}"); view(); warmLease(l)
                 }
             }
             if (peerStalled && stalledAt >= 0 && StallPolicy.switchNow(now - stalledAt + AckWatch.SILENT_MS, offline)) {
@@ -489,30 +490,45 @@ internal class MoqPublisher(
         }
     }
 
-    @Volatile private var warm: Lease? = null
-
-    private fun warmLease() {
-        if (hedge?.isActive == true || warm != null || offline) return
-        hedge = scope.launch {
+    private inner class Hedge(l: Leg) {
+        var ready: Lease? = null // under lock, writable only while this hedge owns the slot
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             mark("warm-lease")
-            warm = runCatching { leases.acquire() }.getOrNull()
+            val lease = runCatching { leases.acquire() }.getOrNull() ?: return@launch
+            val accepted = synchronized(lock) {
+                if (leg !== l || l.hedge !== this@Hedge) false else { ready = lease; true }
+            }
+            // acquire() is blocking: cancellation may already have happened. Release here, not in a new job that
+            // could be cancelled with the publisher before it starts.
+            if (!accepted) runCatching { leases.release(lease) }
         }
     }
 
-    private fun dropWarmLease() {
-        hedge?.cancel(); hedge = null
-        warm?.let { w -> warm = null; scope.launch { runCatching { leases.release(w) } } }
+    private fun warmLease(l: Leg) {
+        val hedge = synchronized(lock) {
+            if (leg !== l || l.hedge != null || offline) return
+            Hedge(l).also { l.hedge = it }
+        }
+        hedge.job.start()
     }
 
-    private fun cancelHedge(why: String) {
-        if (hedge?.isActive == true) mark("warm-cancel:$why")
-        dropWarmLease()
+    /** Detach before cancellation. Once detached, a late acquisition cannot change its ready lease. */
+    private fun takeWarmLease(l: Leg, why: String? = null): Lease? {
+        val hedge = synchronized(lock) { l.hedge.also { l.hedge = null } } ?: return null
+        val active = hedge.job.isActive
+        hedge.job.cancel()
+        if (active && why != null) mark("warm-cancel:$why")
+        return hedge.ready
+    }
+
+    private fun dropWarmLease(l: Leg, why: String? = null) {
+        val lease = takeWarmLease(l, why) ?: return
+        scope.launch { runCatching { leases.release(lease) } }
     }
 
     /** The old leg has been silent past the switch point: dial on the warm lease (or a fresh one) and install. */
     private suspend fun switchLeg(l: Leg) {
-        val ready = warm.also { warm = null }
-        hedge?.cancel(); hedge = null
+        val ready = takeWarmLease(l)
         // Leg loss is the ordinary path from here: the machine redials (and uses no warm lease) if this fails.
         val lease = ready?.takeIf { leaseFresh(it) } ?: run { ready?.let { runCatching { leases.release(it) } }; null }
         if (lease == null) { lost(LegFailure.Network("no acknowledgements"), from = l); return }
