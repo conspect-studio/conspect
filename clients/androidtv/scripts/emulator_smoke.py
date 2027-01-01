@@ -13,6 +13,9 @@ operator's setup and teardown are in clients/androidtv/README.md.
               smoke <dir> --serial emulator-<port> --avd <name>
                                             attaches to the operator's server and emulator, then installs,
                                             launches, and runs the instrumented test on that serial only
+                    [--srt-log <file> --head <sha>]
+                                            qualification only (#834): then also runs the SRT receive class by itself
+                                            and keeps its output in <file>, whatever the result
 """
 from __future__ import annotations
 
@@ -27,6 +30,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import typing
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -47,6 +51,17 @@ MAIN_ACTION = "android.intent.action.MAIN"
 LEANBACK = "android.intent.category.LEANBACK_LAUNCHER"
 TEST_CLASS = "studio.conspect.cast.tv.TsExtractorInstrumentedTest"
 EXPECTED_TESTS = 2
+SRT_TEST_CLASS = "studio.conspect.cast.tv.SrtMessagesInstrumentedTest"
+SRT_METHODS = frozenset({
+    "theProductionSourceUsesSequencesOnEveryConnection",
+    "aRealGapThatTheCounterHidesRestartsAtTheNextKeyframeOnce",
+    "aSilentPeerKeepsTheReadWaitingAndCloseEndsIt",
+    "aTenSecondReaderStallRecoversAtAWholeKeyframe",
+    "aRefusedSetupStillPlaysThroughSrtdroid",
+    "sequencesAreConsecutiveAndATimeoutIsATimeout",
+})
+SRT_EXPECTED_TESTS = len(SRT_METHODS)
+SRT_TIMEOUT = 300
 API_LEVEL = "36"
 EXPECTED_ABIS = ("arm64-v8a", "x86_64")
 TIMEOUT = 120
@@ -384,7 +399,7 @@ def launch(adb: Adb) -> None:
         raise Fail("launch-foreground", f"{ACTIVITY} is not the resumed activity")
 
 
-def parse_instrument(out: str, rc: int) -> int:
+def parse_instrument(out: str, rc: int, expected: int = EXPECTED_TESTS) -> int:
     """Accept only a clean run: exit 0, final INSTRUMENTATION_CODE: -1, no failure records, exactly the expected count."""
     if rc != 0:
         raise Fail("instrument-transport", f"adb shell exited {rc} during instrumentation")
@@ -397,11 +412,11 @@ def parse_instrument(out: str, rc: int) -> int:
         raise Fail("instrument-failure", "instrumentation reported a test or runner failure")
     counts = [int(m.group(1)) for line in lines
               if (m := re.fullmatch(r"OK \((\d+) tests?\)", line.strip()))]
-    if counts != [EXPECTED_TESTS]:
-        raise Fail("instrument-count", f"expected exactly OK ({EXPECTED_TESTS} tests), got {counts}")
+    if counts != [expected]:
+        raise Fail("instrument-count", f"expected exactly OK ({expected} tests), got {counts}")
     passed = sum(1 for line in lines if line.strip() == "INSTRUMENTATION_STATUS_CODE: 0")
-    if passed != EXPECTED_TESTS:
-        raise Fail("instrument-count", f"{passed} passing status records, expected {EXPECTED_TESTS}")
+    if passed != expected:
+        raise Fail("instrument-count", f"{passed} passing status records, expected {expected}")
     return counts[0]
 
 
@@ -411,19 +426,140 @@ def instrument(adb: Adb) -> int:
     return parse_instrument(result.stdout, result.returncode)
 
 
-def smoke(transfer: pathlib.Path, serial: str, avd: str, adb_binary: pathlib.Path) -> None:
+# ------------------------------------------------------ SRT receive qualification (#834), capture runs only
+class SrtQualification(typing.NamedTuple):
+    log: pathlib.Path  # written for every run of the class, passed or not
+    head: str  # the commit the caller verified the APKs were built from
+
+
+def parse_srt(out: str, rc: int) -> list[str]:
+    """Every required test name, with exactly one start and pass per method of this class."""
+    parse_instrument(out, rc, SRT_EXPECTED_TESTS)
+    passed, fields = [], {}
+    active = None
+    finished = False
+    measured = False
+    pending_metric = False
+    for line in (raw.rstrip("\r") for raw in out.splitlines()):
+        if pending_metric:
+            if line != "INSTRUMENTATION_STATUS_CODE: 2":
+                raise Fail("instrument-status", "unterminated SRT stall measurement")
+            pending_metric = False
+            measured = True
+            continue
+        if line.startswith("INSTRUMENTATION_STATUS: srt_stall="):
+            metric = re.fullmatch(r"INSTRUMENTATION_STATUS: srt_stall=(\d{1,10}),(\d{1,10}),(\d{1,12})", line)
+            if measured or fields or active != "aTenSecondReaderStallRecoversAtAWholeKeyframe" or not metric:
+                raise Fail("instrument-status", "unexpected SRT stall measurement")
+            sent, restart, growth = map(int, metric.groups())
+            if sent * 7 * 188 <= 2 * 1024 * 1024 or restart <= 11 or restart % 10 or growth > 16 * 1024 * 1024:
+                raise Fail("instrument-status", "invalid SRT stall load, restart or heap growth")
+            pending_metric = True
+            continue
+        if finished and line.strip():
+            raise Fail("instrument-status", "unexpected output after the SRT runner finished")
+        if line.startswith("INSTRUMENTATION_CODE:"):
+            if line.strip() != "INSTRUMENTATION_CODE: -1":
+                raise Fail("instrument-status", "unexpected SRT runner exit code")
+            finished = True
+            continue
+        if line.startswith(("INSTRUMENTATION_RESULT: shortMsg=", "INSTRUMENTATION_RESULT: longMsg=")):
+            raise Fail("instrument-status", "SRT runner reported an instrumentation error")
+        if match := re.match(r"INSTRUMENTATION_STATUS: (class|test|numtests)=(.*)$", line):
+            if match.group(1) in fields:
+                raise Fail("instrument-status", f"duplicate SRT status field: {match.group(1)}")
+            fields[match.group(1)] = match.group(2)
+        elif match := re.match(r"INSTRUMENTATION_STATUS_CODE: (-?\d+)$", line):
+            if match.group(1) not in ("0", "1") or fields.get("class") != SRT_TEST_CLASS or not fields.get("test"):
+                raise Fail("instrument-status", f"status {match.group(1)} of {fields} is not a start or pass of {SRT_TEST_CLASS}")
+            if fields.get("numtests") != str(SRT_EXPECTED_TESTS):
+                raise Fail("instrument-count", "SRT runner reported an inconsistent test count")
+            if match.group(1) == "1":
+                if active is not None:
+                    raise Fail("instrument-status", "SRT test started before the previous test finished")
+                active = fields["test"]
+            else:
+                if active != fields["test"]:
+                    raise Fail("instrument-status", "SRT pass does not match its start")
+                passed.append(active)
+                active = None
+            fields = {}
+        elif line.startswith("INSTRUMENTATION_STATUS_CODE:"):
+            raise Fail("instrument-status", "malformed SRT status code")
+    if not measured or not finished or active is not None or fields:
+        raise Fail("instrument-status", "unfinished SRT status record")
+    if set(passed) != SRT_METHODS:
+        raise Fail("instrument-count", f"the passing tests are not {SRT_EXPECTED_TESTS} different ones: {passed}")
+    return sorted(passed)
+
+
+def installed_abi(adb: Adb) -> str:
+    """The ABI whose native libraries the installed app runs with; it must be the device's own."""
+    device = adb.run("shell", "getprop", "ro.product.cpu.abi").stdout.strip()
+    dump = adb.run("shell", "dumpsys", "package", APP_ID)
+    found = re.findall(r"^\s*primaryCpuAbi=(\S+)\s*$", dump.stdout, re.M)
+    if dump.returncode != 0 or device not in EXPECTED_ABIS or found != [device]:
+        raise Fail("app-abi", f"{APP_ID} is installed for {found or 'no ABI'}, expected [{device!r}]")
+    return device
+
+
+SRT_LOG_HEADER = ("test_class", "head_sha", "app_abi", "app_apk_sha256", "test_apk_sha256", "exit")
+
+
+def srt_messages(adb: Adb, srt: SrtQualification, digests: dict[str, str]) -> list[str]:
+    """Run the class by itself and keep its output before judging it."""
+    abi = installed_abi(adb)
+    try:
+        result = adb.run("shell", "am", "instrument", "-w", "-r", "-e", "class", SRT_TEST_CLASS,
+                         f"{TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner", timeout=SRT_TIMEOUT)
+        out, status, late = result.stdout, str(result.returncode), None
+    except Fail as exc:
+        cause = exc.__cause__
+        if not isinstance(cause, subprocess.TimeoutExpired):
+            raise
+        out, status, late = cause.output or "", "timeout", exc
+        out = out.decode("utf-8", "replace") if isinstance(out, bytes) else out
+    values = (SRT_TEST_CLASS, srt.head, abi, digests[APP_APK], digests[TEST_APK], status)
+    header = "".join(f"{key}: {value}\n" for key, value in zip(SRT_LOG_HEADER, values))
+    srt.log.write_text(header + "\n" + out)
+    if late is not None:
+        raise late
+    return parse_srt(out, int(status))
+
+
+def srt_record(text: str, head: str) -> dict:
+    """What a kept log proves, judged again from the log alone; anything but a pass at [head] is refused."""
+    header, _, out = text.partition("\n\n")
+    pairs = [line.partition(": ") for line in header.splitlines()]
+    fields = {key: value for key, _, value in pairs}
+    if tuple(key for key, _, _ in pairs) != SRT_LOG_HEADER or fields["test_class"] != SRT_TEST_CLASS:
+        raise Fail("srt-log", "not a log of the SRT receive class")
+    if fields["head_sha"] != head or not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise Fail("srt-log", f"the log is of {fields['head_sha']}, not {head}")
+    if not fields["exit"].isdigit():
+        raise Fail("timeout", "the SRT receive class did not finish")
+    tests = parse_srt(out, int(fields.pop("exit")))
+    return {"result": "passed", "tests": tests} | fields
+
+
+def smoke(transfer: pathlib.Path, serial: str, avd: str, adb_binary: pathlib.Path,
+          srt: SrtQualification | None = None) -> None:
     verify_dir(transfer)
     adb = attach(serial, avd, adb_binary)
     log(f"attached {serial}: AVD {avd}, boot completed, Leanback present")
     with tempfile.TemporaryDirectory(prefix="conspect-tv-apks-") as tmp:
         staged = pathlib.Path(tmp) / "apks"
         stage_private(transfer, staged)
+        digests = {name: sha256_bytes(read_regular(staged / name, MAX_APK_BYTES)) for name in APKS}
         install(adb, staged)
     log("installed the staged APKs on the named serial")
     launch(adb)
     log(f"resumed {ACTIVITY} via MAIN + LEANBACK_LAUNCHER")
     count = instrument(adb)
     log(f"instrumentation OK: {count} tests in {TEST_CLASS}; smoke OK on {serial}")
+    if srt is not None:
+        names = srt_messages(adb, srt, digests)
+        log(f"SRT receive OK: {len(names)} tests in {SRT_TEST_CLASS} on {serial}")
 
 
 def build() -> None:
@@ -452,7 +588,14 @@ def main(argv=None) -> int:
     smoke_parser.add_argument("dir")
     smoke_parser.add_argument("--serial", required=True)
     smoke_parser.add_argument("--avd", required=True)
+    smoke_parser.add_argument("--srt-log", type=pathlib.Path, help="qualification only: run the SRT receive class, keep its output here")
+    smoke_parser.add_argument("--head", default="", help="40-hex commit of the APKs, recorded in --srt-log")
     args = parser.parse_args(argv)
+    srt = None
+    if args.command == "smoke" and (args.srt_log or args.head):
+        if not args.srt_log or not re.fullmatch(r"[0-9a-f]{40}", args.head):
+            parser.error("--srt-log and --head <40-hex commit> go together")
+        srt = SrtQualification(args.srt_log, args.head)
     try:
         if args.command == "build":
             build()
@@ -466,7 +609,7 @@ def main(argv=None) -> int:
             probe(args.serial, args.avd, sdk / "platform-tools" / "adb")
         else:
             sdk = pathlib.Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "")
-            smoke(pathlib.Path(args.dir), args.serial, args.avd, sdk / "platform-tools" / "adb")
+            smoke(pathlib.Path(args.dir), args.serial, args.avd, sdk / "platform-tools" / "adb", srt)
     except Fail as exc:
         print(f"[emulator-smoke] FAIL[{exc.code}]: {exc}", file=sys.stderr)
         return 1

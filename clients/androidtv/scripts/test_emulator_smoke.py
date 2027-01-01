@@ -34,6 +34,26 @@ OK_RUN = (
     "INSTRUMENTATION_CODE: -1\n"
 )
 
+SRT_NAMES = tuple(sorted(es.SRT_METHODS))
+STALL = "aTenSecondReaderStallRecoversAtAWholeKeyframe"
+METRIC = "INSTRUMENTATION_STATUS: srt_stall=4800,3210,1048576\nINSTRUMENTATION_STATUS_CODE: 2\n"
+HEAD = "a" * 40
+
+
+SRT_SUMMARY = f"OK ({es.SRT_EXPECTED_TESTS} tests)"
+
+
+def srt_run(names=SRT_NAMES, *, cls=None, code="0", total=es.SRT_EXPECTED_TESTS, tail=None):
+    """`am instrument -r` output: a start and an end record per test, each ended by its status code."""
+    def record(name, status):
+        return (f"INSTRUMENTATION_STATUS: class={cls or es.SRT_TEST_CLASS}\nINSTRUMENTATION_STATUS: numtests={total}\n"
+                f"INSTRUMENTATION_STATUS: stream=\n.\nINSTRUMENTATION_STATUS: test={name}\n"
+                f"INSTRUMENTATION_STATUS_CODE: {status}\n")
+    if tail is None:
+        tail = f"\n{SRT_SUMMARY}\n\nINSTRUMENTATION_CODE: -1\n"
+    return "".join(record(name, "1") + (METRIC if name == STALL else "")
+                   + record(name, code if name == names[-1] else "0") for name in names) + tail
+
 
 def make_transfer(root: pathlib.Path, *, app=b"app-apk", test=b"test-apk") -> pathlib.Path:
     dest = root / "transfer"
@@ -456,6 +476,8 @@ def good_device_replies(serial="emulator-5554", avd="conspect-tv-test"):
         "resolve-activity": (0, f"priority=0\n{es.ACTIVITY}\n"),
         "am start -W": (0, "Status: ok\n"),
         "dumpsys activity activities": (0, f"  mResumedActivity: ActivityRecord{{1 u0 {es.ACTIVITY} t1}}\n"),
+        "dumpsys package": (0, "Packages:\n  Package [x]\n    primaryCpuAbi=arm64-v8a\n    secondaryCpuAbi=null\n"),
+        f"class {es.SRT_TEST_CLASS} ": (0, srt_run()),
         "am instrument": (0, OK_RUN),
     }
 
@@ -678,6 +700,65 @@ class LaunchAndInstrumentTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "instrument-count")
 
 
+class SrtResultTests(unittest.TestCase):
+    def test_stall_evidence_is_mandatory_and_scoped(self):
+        for bad in ("", METRIC * 2, METRIC.replace("4800", "1593"), METRIC.replace("3210", "3211"),
+                    METRIC.replace("1048576", "16777217"), METRIC.replace("1048576", "-1"), METRIC.splitlines(True)[0]):
+            with self.subTest(bad=bad), self.assertRaises(es.Fail):
+                es.parse_srt(srt_run().replace(METRIC, bad), 0)
+        with self.assertRaises(es.Fail):
+            es.parse_srt(METRIC + srt_run().replace(METRIC, ""), 0)
+
+    def test_all_required_passes_of_the_class_are_accepted(self):
+        self.assertEqual(es.parse_srt(srt_run(), 0), sorted(SRT_NAMES))
+        self.assertEqual(es.parse_srt(srt_run().replace("\n", "\r\n"), 0), sorted(SRT_NAMES))
+
+    def test_anything_but_all_required_passes_is_refused(self):
+        cases = {
+            "previous failed invocation": "INSTRUMENTATION_CODE: 0\n" + srt_run(),
+            "previous successful invocation": "INSTRUMENTATION_CODE: -1\n" + srt_run(),
+            "crash before success": "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\n" + srt_run(),
+            "overwritten method": "INSTRUMENTATION_STATUS: test=wrong\n" + srt_run(),
+            "overwritten class": "INSTRUMENTATION_STATUS: class=other\n" + srt_run(),
+            "overwritten count": "INSTRUMENTATION_STATUS: numtests=6\n" + srt_run(),
+            "malformed status": "INSTRUMENTATION_STATUS_CODE: bad\n" + srt_run(),
+            "substitute stall method": srt_run(tuple(
+                "substitute" if name == "aTenSecondReaderStallRecoversAtAWholeKeyframe" else name for name in SRT_NAMES
+            )),
+            "wrong advertised count": srt_run(total=es.SRT_EXPECTED_TESTS + 1),
+            "missing start": srt_run().split("INSTRUMENTATION_STATUS_CODE: 1\n", 1)[1],
+            "mismatched start": srt_run().replace(f"test={SRT_NAMES[0]}", "test=other", 1),
+            "extra start": srt_run().split("INSTRUMENTATION_STATUS_CODE: 0\n", 1)[0] + srt_run(),
+            "skipped by assumption": srt_run(code="-4"),
+            "ignored": srt_run(code="-3"),
+            "error": srt_run(code="-1"),
+            "all passes and one skipped": srt_run(SRT_NAMES + ("more",), code="-4"),
+            "one test twice": srt_run(SRT_NAMES[:-1] + SRT_NAMES[:1]),
+            "another class": srt_run(cls=es.TEST_CLASS),
+            "extra pass": srt_run(SRT_NAMES + ("more",)),
+            "two summaries": srt_run(tail=f"\n{SRT_SUMMARY}\n{SRT_SUMMARY}\n\nINSTRUMENTATION_CODE: -1\n"),
+            "no end code": srt_run(tail=f"\n{SRT_SUMMARY}\n"),
+            "runner failed": srt_run(tail=f"\n{SRT_SUMMARY}\n\nINSTRUMENTATION_CODE: 0\n"),
+            "the smoke class": OK_RUN,
+        }
+        for name, out in cases.items():
+            with self.subTest(name), self.assertRaises(es.Fail):
+                es.parse_srt(out, 0)
+        with self.assertRaises(es.Fail):
+            es.parse_srt(srt_run(), 1)
+
+    def test_the_kotlin_class_has_exactly_the_expected_tests(self):
+        """A test added or removed there must change the expected count here, before an emulator run finds out."""
+        path = HERE.parent / "app/src/androidTest/kotlin" / (es.SRT_TEST_CLASS.replace(".", "/") + ".kt")
+        source = path.read_text()
+        import re
+        self.assertEqual(set(re.findall(r"@Test\s+fun\s+(\w+)\(", source)), es.SRT_METHODS)
+        self.assertEqual(source.count("@Test "), es.SRT_EXPECTED_TESTS)
+        self.assertEqual(es.SRT_EXPECTED_TESTS, 6)
+        self.assertNotIn("@Ignore", source)
+        self.assertNotIn("assume", source)
+
+
 class SmokeFlowTests(unittest.TestCase):
     """The whole attach flow against a fake smart-socket server and a recording fake adb."""
 
@@ -686,13 +767,18 @@ class SmokeFlowTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.transfer = make_transfer(self.tmp)
 
-    def _run(self, replies, serial="emulator-5554", avd="conspect-tv-test", server_version=b"0029"):
+    def _run(self, replies, serial="emulator-5554", avd="conspect-tv-test", server_version=b"0029", srt=None):
         server = SmartSocketFixture({"host:version": server_version})
         self.addCleanup(server.close)
         fake = FakeAdb(self.tmp, replies)
+        self.fake = fake
         with mock.patch.dict(os.environ, {"ADB_SERVER_SOCKET": f"tcp:127.0.0.1:{server.port}"}):
-            es.smoke(self.transfer, serial, avd, fake.binary)
+            es.smoke(self.transfer, serial, avd, fake.binary, srt)
         return server, fake
+
+    def instrumented(self):
+        """The value of every `-e class` argument sent to the device, in order."""
+        return [c["argv"][c["argv"].index("class") + 1] for c in self.fake.calls() if "instrument" in c["argv"]]
 
     def test_good_path_attaches_installs_launches_and_instruments(self):
         server, fake = self._run(good_device_replies())
@@ -702,6 +788,93 @@ class SmokeFlowTests(unittest.TestCase):
         joined = [" ".join(c["argv"]) for c in fake.calls()]
         self.assertTrue(any("install -r" in j for j in joined))
         self.assertTrue(any("am instrument" in j for j in joined))
+
+    def test_plain_smoke_runs_only_its_own_class(self):
+        self._run(good_device_replies())
+        self.assertEqual(self.instrumented(), [es.TEST_CLASS])
+
+    def srt(self):
+        return es.SrtQualification(self.tmp / "srt-messages.log", HEAD)
+
+    def test_srt_class_runs_by_itself_after_the_smoke_class_and_keeps_its_output(self):
+        srt = self.srt()
+        self._run(good_device_replies(), srt=srt)
+        self.assertEqual(self.instrumented(), [es.TEST_CLASS, es.SRT_TEST_CLASS])
+        self.assertFalse(any("package" in c["argv"] and "-e" in c["argv"] for c in self.fake.calls()))
+        text = srt.log.read_text()
+        self.assertTrue(text.endswith(srt_run()))
+        app = hashlib.sha256(b"app-apk").hexdigest()
+        test = hashlib.sha256(b"test-apk").hexdigest()
+        self.assertEqual(es.srt_record(text, HEAD), {
+            "result": "passed", "test_class": es.SRT_TEST_CLASS, "tests": sorted(SRT_NAMES), "app_abi": "arm64-v8a",
+            "head_sha": HEAD, "app_apk_sha256": app, "test_apk_sha256": test})
+
+    def test_srt_failure_fails_the_smoke_and_still_keeps_its_output(self):
+        for reply, code in (((0, srt_run(code="-2", tail="\nFAILURES!!!\nTests run: 5,  Failures: 1\n\nINSTRUMENTATION_CODE: -1\n")), "instrument-failure"),
+                            ((1, srt_run()), "instrument-transport"),
+                            ((0, srt_run(SRT_NAMES[:4], tail="\nOK (4 tests)\n\nINSTRUMENTATION_CODE: -1\n")), "instrument-count"),
+                            ((0, ""), "instrument-no-final")):
+            with self.subTest(code=code):
+                replies = good_device_replies() | {f"class {es.SRT_TEST_CLASS} ": reply}
+                srt = self.srt()
+                with self.assertRaises(es.Fail) as ctx:
+                    self._run(replies, srt=srt)
+                self.assertEqual(ctx.exception.code, code)
+                self.assertTrue(srt.log.read_text().endswith(reply[1]))
+                with self.assertRaises(es.Fail):
+                    es.srt_record(srt.log.read_text(), HEAD)
+
+    def test_srt_does_not_run_when_the_smoke_class_fails(self):
+        replies = good_device_replies() | {"am instrument": (0, OK_RUN.replace("OK (2 tests)", "OK (1 test)"))}
+        srt = self.srt()
+        with self.assertRaises(es.Fail):
+            self._run(replies, srt=srt)
+        self.assertEqual(self.instrumented(), [es.TEST_CLASS])
+        self.assertFalse(srt.log.exists())
+
+    def test_srt_timeout_keeps_what_was_printed(self):
+        srt = self.srt()
+        real = es.subprocess.run
+
+        def run(cmd, **kw):
+            if es.SRT_TEST_CLASS in cmd:
+                raise es.subprocess.TimeoutExpired(cmd, kw["timeout"], output=b"INSTRUMENTATION_STATUS: test=gap\n")
+            return real(cmd, **kw)
+
+        with mock.patch.object(es.subprocess, "run", run), self.assertRaises(es.Fail) as ctx:
+            self._run(good_device_replies(), srt=srt)
+        self.assertEqual(ctx.exception.code, "timeout")
+        self.assertIn("exit: timeout", srt.log.read_text())
+        self.assertIn("test=gap", srt.log.read_text())
+
+    def test_srt_needs_the_app_installed_for_the_device_abi(self):
+        for dump in ("", "    primaryCpuAbi=null\n", "    primaryCpuAbi=armeabi-v7a\n",
+                     "    primaryCpuAbi=arm64-v8a\n    primaryCpuAbi=x86_64\n"):
+            with self.subTest(dump=dump), self.assertRaises(es.Fail) as ctx:
+                self._run(good_device_replies() | {"dumpsys package": (0, dump)}, srt=self.srt())
+            self.assertEqual(ctx.exception.code, "app-abi")
+            self.assertEqual(self.instrumented(), [es.TEST_CLASS])
+
+    def test_command_line_needs_log_and_exact_head_together(self):
+        base = ["smoke", "dir", "--serial", "emulator-5554", "--avd", "x"]
+        with mock.patch.object(es, "smoke") as run:
+            for extra in (["--srt-log", "a.log"], ["--head", HEAD], ["--srt-log", "a.log", "--head", "main"]):
+                with self.subTest(extra=extra), mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                    es.main(base + extra)
+            run.assert_not_called()
+            self.assertEqual(es.main(base), 0)
+            self.assertIsNone(run.call_args.args[-1])
+            self.assertEqual(es.main(base + ["--srt-log", "a.log", "--head", HEAD]), 0)
+            self.assertEqual(run.call_args.args[-1], es.SrtQualification(pathlib.Path("a.log"), HEAD))
+
+    def test_kept_log_of_another_commit_or_class_proves_nothing(self):
+        srt = self.srt()
+        self._run(good_device_replies(), srt=srt)
+        text = srt.log.read_text()
+        for bad, head in ((text, "b" * 40), (text.replace(es.SRT_TEST_CLASS, es.TEST_CLASS, 1), HEAD),
+                          (text.replace("exit: 0", "exit: 1"), HEAD), (text.partition("\n")[2], HEAD)):
+            with self.assertRaises(es.Fail):
+                es.srt_record(bad, head)
 
     def test_missing_server_stops_before_any_device_call(self):
         probe = socket.socket()
