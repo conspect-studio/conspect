@@ -85,10 +85,11 @@ class AccountActivity : Activity() {
 
     override fun onDestroy() {
         destroyed = true
-        if (::exchange.isInitialized && !isChangingConfigurations && resume && exchange.handoff.active) {
+        if (::exchange.isInitialized && !isChangingConfigurations && exchange.handoff.active) {
             val account = tokens
+            val explicitResume = resume
             exchange.handoff.attach { outcome ->
-                if (outcome == Outcome.SAVED && shouldNotifyLiveResume(true, LiveConnection.runningOwner, account.currentSubject)) {
+                if (outcome == Outcome.SAVED && shouldNotifyLiveResume(explicitResume, LiveConnection.runningOwner, account.currentSubject)) {
                     LiveConnection.signedIn()
                 }
                 true
