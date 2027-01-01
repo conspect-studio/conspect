@@ -404,7 +404,8 @@ internal class LiveRig(
     }.let {}
 
     private fun startPublisher(wantVideo: Boolean, wantAudio: Boolean) {
-        val spec = PublishSpec(encoding?.format ?: studio.conspect.cast.tv.live.session.VideoFormat.AVC3) { venc?.avcC }
+        val spec = PublishSpec(encoding?.format ?: studio.conspect.cast.tv.live.session.VideoFormat.AVC3,
+            videoConfig = { venc?.avcC }, currentSize = { venc?.cfg?.let { it.width to it.height } })
         val owner = Any()
         val next = publisherFor(wantVideo, wantAudio, { aenc?.asc }, { venc?.requestKeyframe() }, { v ->
             h.post {
@@ -1139,7 +1140,8 @@ internal class LiveRig(
 }
 
 /** How the publisher packages video ([format]) and where the AVC1 avcC comes from ([videoConfig]). */
-internal class PublishSpec(val format: studio.conspect.cast.tv.live.session.VideoFormat, val videoConfig: () -> ByteArray?)
+internal class PublishSpec(val format: studio.conspect.cast.tv.live.session.VideoFormat,
+    val videoConfig: () -> ByteArray?, val currentSize: () -> Pair<Int, Int>?)
 
 /** A source failure as the person reads it (lead, design gate 2: a start that fails says what failed). Pure. */
 internal object SourceFailure {

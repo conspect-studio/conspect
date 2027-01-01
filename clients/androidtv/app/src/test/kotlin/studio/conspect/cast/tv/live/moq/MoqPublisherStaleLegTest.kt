@@ -76,7 +76,8 @@ class MoqPublisherStaleLegTest {
     private class Broadcast : MoqBroadcastProducer(NoHandle) {
         val video = Video()
         @Volatile var onFinish: () -> Unit = {}
-        override fun publishVideo(init: MoqVideoInit): MoqMediaProducer = video
+        var description = byteArrayOf()
+        override fun publishVideo(init: MoqVideoInit): MoqMediaProducer { description = init.data; return video }
         override fun setVideoProperties(properties: MoqVideoProperties) = Unit
         override fun announce(route: MoqRoute) = Unit
         override fun finish() = onFinish()
@@ -125,9 +126,10 @@ class MoqPublisherStaleLegTest {
     @Volatile private var onMark: (String) -> Unit = {}
     private val publisher = newPublisher()
 
-    private fun newPublisher(clock: () -> Long = CLOCK, dispatcher: CoroutineDispatcher = Dispatchers.IO) =
+    private fun newPublisher(clock: () -> Long = CLOCK, dispatcher: CoroutineDispatcher = Dispatchers.IO, config: (() -> ByteArray?)? = null) =
         MoqPublisher(EnginePublishLeases(engine, "https://engine.test", SOURCE, { "token" }, clock),
-        MoqTls(), wantVideo = true, wantAudio = false, videoHint = 320 to 180, audioConfig = { null }, quality = null,
+        MoqTls(), videoFormat = if (config == null) studio.conspect.cast.tv.live.session.VideoFormat.AVC3 else studio.conspect.cast.tv.live.session.VideoFormat.AVC1,
+        videoConfig = config ?: { null }, wantVideo = true, wantAudio = false, videoHint = 320 to 180, audioConfig = { null }, quality = null,
         requestKeyframe = {}, applyQuality = {}, onView = { views += it }, nowMs = clock, timeline = { onMark(it) },
         connect = { _, _ ->
             val session = Session().also { sessions += it }
@@ -198,6 +200,42 @@ class MoqPublisherStaleLegTest {
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun avc1ResizeRejectsOldCatalogEvenAcrossAStallSwitch() {
+        val scheduler = TestCoroutineScheduler()
+        var config = byteArrayOf(1, 2)
+        val subject = newPublisher({ scheduler.currentTime }, StandardTestDispatcher(scheduler)) { config.copyOf() }
+        val idr = EncodedUnit(byteArrayOf(0, 0, 0, 1, 0x65, 1), 1L, true)
+        try {
+            subject.start()
+            scheduler.runCurrent()
+            val first = sessions.single()
+            subject.video(idr)
+            assertEquals(1L, subject.sentVideo)
+            first.noReplies = true
+            onMark = { if (it.startsWith("switch-announce")) {
+                config = byteArrayOf(1, 3) // the second encoder wins during the switch
+                subject.video(idr)
+            } }
+            scheduler.advanceTimeBy(3_000)
+            scheduler.runCurrent()
+            assertEquals(1L, subject.stallSwitches)
+            assertEquals(1L, subject.droppedOffline)
+            assertTrue(sessions.last().broadcast.description.contentEquals(config))
+            subject.video(idr)
+            assertEquals(2L, subject.sentVideo)
+            config = byteArrayOf(1, 4) // healthy transport, another resolution step
+            repeat(50) { subject.video(idr) }
+            scheduler.advanceTimeBy(3_000)
+            scheduler.runCurrent()
+            assertEquals(3, sessions.size)
+            assertEquals(51L, subject.droppedOffline)
+            assertTrue(sessions.last().broadcast.description.contentEquals(config))
+        } finally {
+            subject.stop()
+            scheduler.advanceUntilIdle()
+        }
+    }
+
     @Test fun aSilentStatsResultThatReturnsAfterRetirementCannotPoisonTheNewLeg() {
         val scheduler = TestCoroutineScheduler()
         val subject = newPublisher({ scheduler.currentTime }, StandardTestDispatcher(scheduler))

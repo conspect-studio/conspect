@@ -106,6 +106,7 @@ internal class MoqPublisher(
      *  dial, lease, dialled, announced, first-key. Splits a recovery into detection, backoff, lease, dial and key. */
     private val timeline: (String) -> Unit = {},
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val currentSize: () -> Pair<Int, Int>? = { videoHint },
     /** One connection per lease URL; a test gives its own. */
     private val connect: suspend (String, MoqTls) -> Moq = { url, t -> dialMoq(url, t) },
 ) {
@@ -152,7 +153,7 @@ internal class MoqPublisher(
         private set
     @Volatile var unconfirmedAudio = 0L
         private set
-    @Volatile private var avcC: ByteArray? = null
+    private val usesDescription = videoFormat == studio.conspect.cast.tv.live.session.VideoFormat.AVC1
     @Volatile private var otherDevice = false
 
     internal companion object {
@@ -177,7 +178,9 @@ internal class MoqPublisher(
     private inner class Leg(
         val lease: Lease, val moq: Moq, val broadcast: MoqBroadcastProducer,
         val videoOut: MoqMediaProducer?, val audioOut: MoqMediaProducer?, val audio: Boolean, val asc: ByteArray?,
+        val description: ByteArray?,
     ) {
+        fun obsolete() = description != null && !description.contentEquals(videoConfig())
         var hedge: Hedge? = null // under lock
         // Read and written under lock; no acknowledgement or pending write belongs to another leg.
         var peerStalled = false
@@ -263,6 +266,9 @@ internal class MoqPublisher(
     fun video(u: EncodedUnit) {
         val l = leg
         val p = l?.videoOut ?: run { droppedOffline++; return }
+        // EncoderSwap promotes the new encoder before its first IDR. Never strip its SPS/PPS
+        // under another catalog. The control loop coalesces changes; no jobs or queues per frame.
+        if (l.obsolete()) { droppedOffline++; return }
         if (l.awaitingKey) {
             if (!u.key) { droppedBeforeKey++; return }
             l.awaitingKey = false
@@ -372,7 +378,6 @@ internal class MoqPublisher(
         val avcC = if (wantVideo && videoFormat == studio.conspect.cast.tv.live.session.VideoFormat.AVC1) waitFor(5_000) { videoConfig() } else null
         if (wantVideo && videoFormat == studio.conspect.cast.tv.live.session.VideoFormat.AVC1 && avcC == null)
             return lost(LegFailure.Codec("video encoder produced no config"))
-        this.avcC = avcC
         val lease = try { leases.acquire() } catch (e: LeaseRefused) { otherDevice = OtherDevice.of(e.failure); view(); return lost(e.failure) }
             catch (e: Throwable) { return lost(LegFailure.Network(e.javaClass.simpleName)) }
         otherDevice = false
@@ -396,7 +401,15 @@ internal class MoqPublisher(
             reached("dialled"); mark(if (switching) "switch-announce" else "dialled")
             val broadcast = moq.createBroadcast(lease.broadcast)
             reached("broadcast")
-            val v = if (video) broadcast.publishVideo(videoInit(videoFormat, avcC, videoHint)) else null
+            // Snapshot after connect, including on a warm switch. No publisher-wide dial cache.
+            val hint = if (video && usesDescription) currentSize() else videoHint
+            val description = if (video && usesDescription) videoConfig()?.copyOf() else null
+            if (video && usesDescription && (description == null || hint != currentSize())) {
+                runCatching { broadcast.finish() }
+                runCatching { moq.close() }; runCatching { leases.release(lease) }
+                return lost(LegFailure.Network("video configuration changed"), from = replacing)
+            }
+            val v = if (video) broadcast.publishVideo(videoInit(videoFormat, description, hint)) else null
             // Publisher max age (TRACK_INFO "Publisher Max Age", the ceiling on any subscriber's max_age): moq-ffi
             // 0.4.27 publishVideo/publishAudio accept the track with hang's container track_info, max_age = 30 s
             // (hang 0.21.24 container::MAX_AGE; moq-net's own default is 5 s), and the Init structs expose no field to
@@ -406,7 +419,7 @@ internal class MoqPublisher(
             if (video) runCatching { broadcast.setVideoProperties(MoqVideoProperties(rotation = videoRotation.toDouble())) }
             broadcast.announce(MoqRoute())
             reached("announced"); mark("announced")
-            val l = Leg(lease, moq, broadcast, v, a, audio, asc)
+            val l = Leg(lease, moq, broadcast, v, a, audio, asc, description)
             val accepted = synchronized(lock) {
                 if (replacing != null) {
                     // Only over the stalled live leg it replaces (whose ingest session the claim just superseded).
@@ -480,6 +493,8 @@ internal class MoqPublisher(
             // threshold is unchanged, so a finer grid cannot turn a healthy gap into a stall.
             delay(AckWatch.STEP_MS)
             if (leg !== l) return
+            // One bounded retry via the normal leg machine, even when stats are unavailable.
+            if (l.obsolete()) return lost(LegFailure.Network("video configuration changed"), from = l)
             val st = runCatching { l.moq.session.stats() }.getOrNull() ?: continue
             val now = nowMs()
             val before = w.unprovenSteps
