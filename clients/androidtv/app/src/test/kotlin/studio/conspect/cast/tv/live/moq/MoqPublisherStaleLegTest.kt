@@ -17,12 +17,14 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import studio.conspect.cast.tv.live.media.EncodedUnit
+import studio.conspect.cast.tv.live.media.EncoderSwap
 import studio.conspect.cast.tv.live.session.EngineHttp
 import studio.conspect.cast.tv.live.session.EnginePublishLeases
 import studio.conspect.cast.tv.live.session.EngineResponse
 import studio.conspect.cast.tv.live.session.LegFailure
 import studio.conspect.cast.tv.live.session.LegState
 import studio.conspect.cast.tv.live.session.PersonReason
+import uniffi.moq.MoqAudioInit
 import uniffi.moq.MoqBroadcastProducer
 import uniffi.moq.MoqClient
 import uniffi.moq.MoqConnectionStats
@@ -75,6 +77,8 @@ class MoqPublisherStaleLegTest {
     }
     private class Broadcast : MoqBroadcastProducer(NoHandle) {
         val video = Video()
+        val audio = Video()
+        override fun publishAudio(init: MoqAudioInit): MoqMediaProducer = audio
         @Volatile var onFinish: () -> Unit = {}
         var description = byteArrayOf()
         override fun publishVideo(init: MoqVideoInit): MoqMediaProducer { description = init.data; return video }
@@ -98,7 +102,7 @@ class MoqPublisherStaleLegTest {
             val n = synchronized(this) { ++leases }
             beforeLeaseReply(n)
             return """{"lease_id":"lease-$n","generation":$n,"url":"https://engine.test/m?ticket=$n","broadcast":"$SOURCE",""" +
-                """"ticket_expires_in_ms":60000,"expires_in_ms":600000,"tracks":{"camera":true,"mic":false}}"""
+                """"ticket_expires_in_ms":60000,"expires_in_ms":600000,"tracks":{"camera":true,"mic":true}}"""
         }
 
         override fun call(method: String, url: String, bearer: String?, body: String?, contentType: String): EngineResponse = when (method) {
@@ -126,10 +130,10 @@ class MoqPublisherStaleLegTest {
     @Volatile private var onMark: (String) -> Unit = {}
     private val publisher = newPublisher()
 
-    private fun newPublisher(clock: () -> Long = CLOCK, dispatcher: CoroutineDispatcher = Dispatchers.IO, config: (() -> ByteArray?)? = null) =
+    private fun newPublisher(clock: () -> Long = CLOCK, dispatcher: CoroutineDispatcher = Dispatchers.IO, audio: Boolean = false, config: (() -> ByteArray?)? = null) =
         MoqPublisher(EnginePublishLeases(engine, "https://engine.test", SOURCE, { "token" }, clock),
         MoqTls(), videoFormat = if (config == null) studio.conspect.cast.tv.live.session.VideoFormat.AVC3 else studio.conspect.cast.tv.live.session.VideoFormat.AVC1,
-        videoConfig = config ?: { null }, wantVideo = true, wantAudio = false, videoHint = 320 to 180, audioConfig = { null }, quality = null,
+        videoConfig = config ?: { null }, wantVideo = true, wantAudio = audio, videoHint = 320 to 180, audioConfig = { if (audio) byteArrayOf(0x12, 0x10) else null }, quality = null,
         requestKeyframe = {}, applyQuality = {}, onView = { views += it }, nowMs = clock, timeline = { onMark(it) },
         connect = { _, _ ->
             val session = Session().also { sessions += it }
@@ -209,27 +213,85 @@ class MoqPublisherStaleLegTest {
             subject.start()
             scheduler.runCurrent()
             val first = sessions.single()
-            subject.video(idr)
+            subject.video(idr, config)
             assertEquals(1L, subject.sentVideo)
             first.noReplies = true
             onMark = { if (it.startsWith("switch-announce")) {
                 config = byteArrayOf(1, 3) // the second encoder wins during the switch
-                subject.video(idr)
+                subject.video(idr, config)
             } }
             scheduler.advanceTimeBy(3_000)
             scheduler.runCurrent()
             assertEquals(1L, subject.stallSwitches)
             assertEquals(1L, subject.droppedOffline)
             assertTrue(sessions.last().broadcast.description.contentEquals(config))
-            subject.video(idr)
+            subject.video(idr, config)
             assertEquals(2L, subject.sentVideo)
             config = byteArrayOf(1, 4) // healthy transport, another resolution step
-            repeat(50) { subject.video(idr) }
+            repeat(50) { subject.video(idr, config) }
             scheduler.advanceTimeBy(3_000)
             scheduler.runCurrent()
             assertEquals(3, sessions.size)
             assertEquals(51L, subject.droppedOffline)
             assertTrue(sessions.last().broadcast.description.contentEquals(config))
+        } finally {
+            subject.stop()
+            scheduler.advanceUntilIdle()
+        }
+    }
+
+    @Test fun avc1RejectsHeldFramesBeforeEncoderSwapPromotesTheirSource() {
+        val scheduler = TestCoroutineScheduler()
+        val swap = EncoderSwap<ByteArray>({}, {}, { scheduler.currentTime })
+        val old = byteArrayOf(1, 2)
+        val resized = byteArrayOf(1, 3)
+        swap.set(old)
+        val subject = newPublisher({ scheduler.currentTime }, StandardTestDispatcher(scheduler)) { swap.current }
+        val idr = EncodedUnit(byteArrayOf(0, 0, 0, 1, 0x65, 1), 2L, true)
+        try {
+            subject.start()
+            scheduler.runCurrent()
+            subject.video(idr, old)
+            swap.begin(resized)
+            swap.output(resized, 2L, true) {
+                assertTrue(swap.current === old)
+                subject.video(idr, resized)
+            }
+            swap.output(old, 2L, false) { error("old encoder crossed the cut") }
+            assertEquals(1L, subject.sentVideo)
+            assertEquals(1L, subject.droppedOffline)
+            scheduler.advanceTimeBy(3_000)
+            assertTrue(sessions.last().broadcast.description.contentEquals(resized))
+            subject.video(idr, resized)
+            assertEquals(2L, subject.sentVideo)
+        } finally {
+            subject.stop()
+            scheduler.advanceUntilIdle()
+        }
+    }
+
+    @Test fun absentAvc1EncoderKeepsAudioLiveIncludingAcrossStallSwitch() {
+        val scheduler = TestCoroutineScheduler()
+        val initial = byteArrayOf(1, 2)
+        var config: ByteArray? = initial
+        val subject = newPublisher({ scheduler.currentTime }, StandardTestDispatcher(scheduler), audio = true) { config }
+        val unit = EncodedUnit(byteArrayOf(1), 1L, true)
+        try {
+            subject.start()
+            scheduler.runCurrent()
+            val first = sessions.single()
+            config = null
+            scheduler.advanceTimeBy(3_000)
+            assertEquals(1, sessions.size)
+            subject.audio(unit)
+            assertEquals(1L, subject.sentAudio)
+            first.noReplies = true
+            scheduler.advanceTimeBy(3_000)
+            assertEquals(1L, subject.stallSwitches)
+            assertTrue(sessions.last().broadcast.description.contentEquals(initial))
+            subject.audio(unit)
+            assertEquals(2L, subject.sentAudio)
+            assertEquals(0L, subject.redials)
         } finally {
             subject.stop()
             scheduler.advanceUntilIdle()

@@ -581,8 +581,9 @@ internal class LiveRig(
         // The clock of the camera in use, read per frame: a switch may bring a camera with another clock.
         return LiveVideoEncoder(c, { ns -> track.stamp(clk.toUs(ns, v.domain)) }, { u: EncodedUnit ->
             val e = self ?: return@LiveVideoEncoder
+            val sourceConfig = e.avcC // capture before EncoderSwap can hold the unit
             swap.output(e, u.ptsUs, u.key) {
-                publisher?.video(u); lastVideoMs = nowMs()
+                publisher?.video(u, sourceConfig); lastVideoMs = nowMs()
                 // Pictures flow again: a camera failure from before is over (one state for the screen: lead, font 2.0).
                 if (failure?.startsWith("Camera") == true) failure = null
             }

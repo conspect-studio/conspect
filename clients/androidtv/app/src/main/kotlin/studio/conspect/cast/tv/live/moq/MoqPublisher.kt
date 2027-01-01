@@ -178,9 +178,14 @@ internal class MoqPublisher(
     private inner class Leg(
         val lease: Lease, val moq: Moq, val broadcast: MoqBroadcastProducer,
         val videoOut: MoqMediaProducer?, val audioOut: MoqMediaProducer?, val audio: Boolean, val asc: ByteArray?,
-        val description: ByteArray?,
+        val description: ByteArray?, val hint: Pair<Int, Int>?,
     ) {
-        fun obsolete() = description != null && !description.contentEquals(videoConfig())
+        fun obsolete(): Boolean {
+            val previous = description ?: return false
+            // No encoder (or no CSD yet) is not a resize. Keep the audio leg alive.
+            val active = videoConfig() ?: return false
+            return !previous.contentEquals(active)
+        }
         var hedge: Hedge? = null // under lock
         // Read and written under lock; no acknowledgement or pending write belongs to another leg.
         var peerStalled = false
@@ -263,12 +268,15 @@ internal class MoqPublisher(
     fun stop() = post(LegEvent.Stop)
 
     /** Encoder thread. Never blocks: no producer = dropped. */
-    fun video(u: EncodedUnit) {
+    /** [sourceConfig] is the configuration of the encoder that emitted this unit, not the current encoder. */
+    fun video(u: EncodedUnit, sourceConfig: ByteArray? = null) {
         val l = leg
         val p = l?.videoOut ?: run { droppedOffline++; return }
-        // EncoderSwap promotes the new encoder before its first IDR. Never strip its SPS/PPS
-        // under another catalog. The control loop coalesces changes; no jobs or queues per frame.
-        if (l.obsolete()) { droppedOffline++; return }
+        // The handoff can deliver the new encoder's IDR before it becomes current. Never strip
+        // SPS/PPS against another catalog. No jobs or queues per frame.
+        if (usesDescription && (sourceConfig == null || !sourceConfig.contentEquals(l.description))) {
+            droppedOffline++; return
+        }
         if (l.awaitingKey) {
             if (!u.key) { droppedBeforeKey++; return }
             l.awaitingKey = false
@@ -402,9 +410,14 @@ internal class MoqPublisher(
             val broadcast = moq.createBroadcast(lease.broadcast)
             reached("broadcast")
             // Snapshot after connect, including on a warm switch. No publisher-wide dial cache.
-            val hint = if (video && usesDescription) currentSize() else videoHint
-            val description = if (video && usesDescription) videoConfig()?.copyOf() else null
-            if (video && usesDescription && (description == null || hint != currentSize())) {
+            val activeHint = if (video && usesDescription) currentSize() else videoHint
+            val activeDescription = if (video && usesDescription) videoConfig() else null
+            // If video is temporarily absent, a stalled leg can still recover audio with its
+            // last catalog. Only units that match that catalog can use its video track.
+            val description = (activeDescription ?: replacing?.description)?.copyOf()
+            val hint = if (activeDescription == null && description != null) replacing?.hint else activeHint
+            if (video && usesDescription && (description == null ||
+                    (activeDescription != null && activeHint != currentSize()))) {
                 runCatching { broadcast.finish() }
                 runCatching { moq.close() }; runCatching { leases.release(lease) }
                 return lost(LegFailure.Network("video configuration changed"), from = replacing)
@@ -419,7 +432,7 @@ internal class MoqPublisher(
             if (video) runCatching { broadcast.setVideoProperties(MoqVideoProperties(rotation = videoRotation.toDouble())) }
             broadcast.announce(MoqRoute())
             reached("announced"); mark("announced")
-            val l = Leg(lease, moq, broadcast, v, a, audio, asc, description)
+            val l = Leg(lease, moq, broadcast, v, a, audio, asc, description, hint)
             val accepted = synchronized(lock) {
                 if (replacing != null) {
                     // Only over the stalled live leg it replaces (whose ingest session the claim just superseded).
@@ -493,7 +506,7 @@ internal class MoqPublisher(
             // threshold is unchanged, so a finer grid cannot turn a healthy gap into a stall.
             delay(AckWatch.STEP_MS)
             if (leg !== l) return
-            // One bounded retry via the normal leg machine, even when stats are unavailable.
+            // A real resize needs a fresh catalog. A normal redial briefly interrupts audio too.
             if (l.obsolete()) return lost(LegFailure.Network("video configuration changed"), from = l)
             val st = runCatching { l.moq.session.stats() }.getOrNull() ?: continue
             val now = nowMs()
