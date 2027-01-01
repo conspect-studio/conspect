@@ -62,6 +62,13 @@ open class ShellActivity : Activity() {
         }
     }
 
+    private fun savedLiveIntent() = try {
+        studio.conspect.cast.tv.live.service.LiveIntentStore(LiveService.intentFile(this)).load()
+    } catch (e: Exception) {
+        android.util.Log.w("LiveStorage", "notification intent read failed: ${e.javaClass.simpleName}")
+        null
+    }
+
     /** An interruption tap opens the screen. Only Go live starts a new broadcast. */
     private fun resumeIfTapped(i: Intent?): Boolean {
         if (liveLaunchRoute(i?.action) == LiveLaunchRoute.SIGN_IN_RESUME) {
@@ -69,8 +76,7 @@ open class ShellActivity : Activity() {
             // After sign-in, LiveConnection.signedIn() renews the session and the held legs resume by themselves
             // (same destination, no second tap). The ISO never stopped.
             i?.action = null
-            val kept = studio.conspect.cast.tv.live.service.LiveIntentStore(
-                studio.conspect.cast.tv.live.service.LiveService.intentFile(this)).load() ?: return true
+            val kept = savedLiveIntent() ?: return true
             startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
                 .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, kept.engineId)
                 .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, kept.objectId)
@@ -80,17 +86,13 @@ open class ShellActivity : Activity() {
         }
         if (liveLaunchRoute(i?.action) != LiveLaunchRoute.RESUME) return false
         i?.action = null
-        val kept = studio.conspect.cast.tv.live.service.LiveIntentStore(
-            studio.conspect.cast.tv.live.service.LiveService.intentFile(this)).load()
+        val kept = savedLiveIntent() ?: return true
         val interrupted = !LiveService.activeBroadcast
         fun openLive() = startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
             .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_INTERRUPTED, interrupted)
-            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, kept?.engineId)
-            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, kept?.objectId)
-            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, kept?.destination))
-        // Nothing stored (already stopped, or cleared): nothing to resume and no service to start (lead: a
-        // startForegroundService the service then cannot keep is a process kill).
-        if (kept == null) return true
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, kept.engineId)
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, kept.objectId)
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, kept.destination))
         // A generic interruption alert is not consent to restart capture, even after a fresh connection.
         if (interrupted) {
             runCatching {
