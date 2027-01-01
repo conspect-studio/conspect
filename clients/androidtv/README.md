@@ -56,6 +56,9 @@ adb install -r app-debug.apk
 
 - `app/src/androidTest/.../TsExtractorInstrumentedTest`: `TimestampAdjuster(MODE_NO_OFFSET)` keeps the wire PTS
   and unwraps the 33-bit cycle (needs an emulator or a TV; CI does not run it).
+- `app/src/androidTest/.../SrtMessagesInstrumentedTest`: the real `SrtDataSource` over loopback SRT: packet sequences in
+  use, a real gap restarting at the next keyframe, receive timeout, close, and the drop-counter fallback. Not run on any
+  device yet; run it on each shipped ABI.
 - Not written yet (device procedure): a synthetic TS through `TsExtractor` to the renderer's presentation time
   (`VideoFrameMetadataListener`), which gates the SRT `latency_ms` method; the reader stall; libsrt discarding
   rather than growing when the player stops reading; the launch, decline and fallback behaviour.

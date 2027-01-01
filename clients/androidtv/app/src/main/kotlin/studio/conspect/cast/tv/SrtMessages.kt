@@ -37,9 +37,10 @@ internal class JnaSrt(library: NativeLibrary) : SrtNative {
 class SrtMessages internal constructor(
     private val native: SrtNative,
     private val socket: Int,
-    private val broken: (String) -> Unit,
+    private val warn: (String) -> Unit,
 ) {
     private val control = Memory(GUARDED_SIZE)
+    private var failed = false
 
     /** Of the last message received. */
     var sequence = -1
@@ -60,10 +61,11 @@ class SrtMessages internal constructor(
 
     /**
      * libsrt's own result: the size, 0 when closed, negative on an error or timeout. A failure of the call itself may
-     * come after libsrt handed the message over, so it is never repeated another way: this connection ends and the
-     * next one does not use sequences.
+     * come after libsrt handed the message over, so nothing more is received on this connection, in any way. It says
+     * nothing about the library, which passed the checks above: the next connection uses sequences again.
      */
     fun receive(buf: ByteArray): Int {
+        if (failed) throw IOException("srt read failed")
         val n = try {
             control.setInt(PKTSEQ, -1)
             native.receive(socket, buf, control).also { sequence = control.getInt(PKTSEQ) }
@@ -77,7 +79,8 @@ class SrtMessages internal constructor(
     }
 
     private fun fail(why: String): Nothing {
-        broken(why)
+        failed = true
+        warn("SRT receive failed, the connection ends: $why")
         throw IOException("srt read failed")
     }
 
@@ -92,8 +95,12 @@ class SrtMessages internal constructor(
 }
 
 /**
- * Decides once per connection whether packet sequences can be had. When they cannot, [open] answers null, says why
- * once, and the caller receives through srtdroid and judges loss as it did before sequences ([SrtDropGuard]).
+ * Decides once per connection whether packet sequences can be had. When they cannot, [open] answers null and the caller
+ * receives through srtdroid and judges loss as it did before sequences ([SrtDropGuard]).
+ *
+ * Only the setup can rule sequences out for good: a missing library or symbol, another version or layout, or a socket
+ * handle that is not where it is read. Those are facts about the installed app, so they are said once and not tried
+ * again. What happens while receiving belongs to that connection alone.
  */
 class SrtSequenceAccess internal constructor(private val load: () -> SrtNative, private val warn: (String) -> Unit) {
     @Volatile
@@ -106,23 +113,22 @@ class SrtSequenceAccess internal constructor(private val load: () -> SrtNative, 
     internal fun open(handle: () -> Int): SrtMessages? {
         if (unavailable) return null
         return try {
-            SrtMessages(load(), handle(), ::disable)
+            SrtMessages(load(), handle(), warn)
         } catch (e: Exception) {
-            disable("${e.javaClass.simpleName} ${e.message}")
-            null
+            incompatible(e)
         } catch (e: LinkageError) {
-            disable("${e.javaClass.simpleName} ${e.message}")
-            null
+            incompatible(e)
         }
     }
 
-    private fun disable(why: String) {
-        if (!unavailable) warn("no SRT packet sequences, using the drop counter: $why")
+    private fun incompatible(e: Throwable): SrtMessages? {
+        if (!unavailable) warn("no SRT packet sequences, using the drop counter: ${e.javaClass.simpleName} ${e.message}")
         unavailable = true
+        return null
     }
 
     companion object {
-        /** One per process: a library that failed once is not tried again. */
+        /** One per process, as the library is. */
         val app = SrtSequenceAccess({ JnaSrt(NativeLibrary.getInstance("srtdroid")) }) { Log.w("SrtDataSource", it) }
     }
 }

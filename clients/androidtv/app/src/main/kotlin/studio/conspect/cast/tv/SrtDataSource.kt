@@ -66,15 +66,20 @@ internal class SequencedLink(
     private val timedOut: () -> Boolean,
     private val closeSocket: () -> Unit,
 ) : SrtLink {
+    @Volatile
+    private var closed = false
+
     override fun recv(buf: ByteArray): Int {
+        if (closed) throw IOException("srt closed") // the handle is a bare number: never use it after close
         val n = messages.receive(buf)
         if (n > 0) return n
         if (n == 0) throw IOException("srt closed")
-        if (timedOut()) throw SrtTimeout()
+        if (timedOut()) throw SrtTimeout() // libsrt's last error is per thread: ask before any other call
         throw IOException("srt read failed")
     }
 
     override fun close() {
+        closed = true
         runCatching(closeSocket)
     }
 }
@@ -94,6 +99,7 @@ internal class SequencedLink(
 class SrtDataSource(
     private val config: SrtConfig,
     private val events: Events,
+    private val sequences: SrtSequenceAccess = SrtSequenceAccess.app,
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     interface Events {
@@ -106,6 +112,10 @@ class SrtDataSource(
 
     private var socket: SrtSocket? = null
     private var reader: SrtReader? = null
+
+    /** Whether the open connection judges loss by packet sequence; false is the drop-counter fallback. */
+    internal var sequenced = false
+        private set
 
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
@@ -130,7 +140,8 @@ class SrtDataSource(
             throw IOException("srt connect failed: ${e.javaClass.simpleName}")
         }
         socket = s
-        val messages = SrtSequenceAccess.app.open(s)
+        val messages = sequences.open(s)
+        sequenced = messages != null
         reader = if (messages != null) {
             val link = SequencedLink(messages, { SrtError.lastError == ErrorType.ETIMEOUT }, s::close)
             SrtReader(link, SrtLossGuard(messages::sequence, events::onLoss)::process)

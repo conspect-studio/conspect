@@ -4,7 +4,6 @@ import com.sun.jna.Native
 import com.sun.jna.NativeLibrary
 import com.sun.jna.Pointer
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -85,23 +84,58 @@ class SrtMessagesTest {
         assertEquals(emptyList<String>(), warnings) // none of these is a failure of the access
     }
 
-    /** libsrt may have handed the message over already: no second receive, and the next connection goes without. */
-    @Test fun aFailedCallEndsTheConnectionWithoutReceivingAgain() {
+    /**
+     * libsrt may have handed the message over already, so nothing more is received on this connection. The library is
+     * fine: later connections must not lose sequences for the life of the process.
+     */
+    @Test fun aFailedReceiveEndsOnlyItsOwnConnection() {
         val failures = listOf<(ByteArray, Pointer) -> Int>(
-            { _, _ -> throw UnsatisfiedLinkError() }, { _, _ -> throw IllegalStateException() }, { _, _ -> 1316 }, // no sequence
+            { _, _ -> throw IllegalStateException() }, { _, _ -> throw UnsatisfiedLinkError() }, { _, _ -> 1316 }, // no sequence
         )
         for (failure in failures) {
             warnings.clear()
             val fake = Fake().apply { answer = failure }
-            val access = access { fake }
-            val reader = SrtReader(link(fake, access).first)
-            assertThrows(IOException::class.java) { reader.read(ByteArray(10), 0, 10) }
-            assertEquals(1, fake.calls)
+            var loads = 0
+            val access = access { loads += 1; fake }
+            val (link, _) = link(fake, access)
+            val reader = SrtReader(link)
+            repeat(2) { assertThrows(IOException::class.java) { reader.read(ByteArray(10), 0, 10) } }
+            assertEquals("never received again on this connection", 1, fake.calls)
             assertEquals(1, warnings.size)
-            assertNull(access.open { 7 })
+
+            fake.answer = { _, c -> c.setInt(SrtMessages.PKTSEQ, 5); 188 }
+            val (next, messages) = link(fake, access)
+            assertEquals(188, next.recv(ByteArray(1500)))
+            assertEquals(5, messages.sequence)
+            assertEquals(2, loads)
+            assertEquals("the setup was never called incompatible", 1, warnings.size)
         }
-        assertNotNull(access { Fake() }.open { 7 })
     }
+
+    /** A failure of one connection must not hide that another one is refused for good, or the other way round. */
+    @Test fun anIncompatibleSetupStaysRefusedAfterAReceiveFailure() {
+        var fake = Fake().apply { answer = { _, _ -> throw IllegalStateException() } }
+        val access = access { fake }
+        assertThrows(IOException::class.java) { link(fake, access).first.recv(ByteArray(1500)) }
+        fake = Fake(version = 0x010508)
+        assertNull(access.open { 7 })
+        fake = Fake()
+        assertNull(access.open { 7 })
+        assertEquals(2, warnings.size)
+    }
+
+    @Test fun aClosedLinkNeverUsesTheHandleAgain() {
+        val fake = Fake()
+        var closes = 0
+        val link = SequencedLink(checkNotNull(access { fake }.open { 7 }), { false }, { closes += 1 })
+        link.close()
+        assertEquals("srt closed", assertThrows(IOException::class.java) { link.recv(ByteArray(1500)) }.message)
+        assertEquals(0, fake.calls)
+        assertEquals(1, closes)
+        assertEquals(emptyList<String>(), warnings)
+    }
+
+    @Test fun aWholeLiveMessageFitsTheReadersBuffer() = assertTrue(SrtReader.MESSAGE_MAX >= 1456)
 }
 
 /** The fallback judges loss as the app did before packet sequences. */
