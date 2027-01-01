@@ -53,6 +53,32 @@ class FragmentedIsoPublishTest {
     /** The JVM half of IsoClipProbe.inspectForPublication: whole boxes, index + media, real spans in the header. */
     private fun check(f: File): Boolean = RandomAccessFile(f, "r").use { completeIsoContainer(it.channel) && fragmentedSpansOk(it.channel) }
 
+    @Test fun scanBudgetNeverTruncatesAValidTake() {
+        val file = temp.newFile("budget.mp4")
+        write(file, 4)
+        val original = file.readBytes()
+        assertNull(studio.conspect.cast.tv.iso.store.IsoFragments.truncateToFragments(file, maxBoxes = 4))
+        org.junit.Assert.assertArrayEquals(original, file.readBytes())
+    }
+
+    @Test fun longLiveTakesSurviveBothPublicationAndRecovery() {
+        // A keyframe per second gives a moof and an mdat per second, beyond the old 4096-box ceiling.
+        val store = IsoClipStore(temp.root) { file, _ -> check(file) }
+        for (clean in listOf(true, false)) {
+            val take = store.reserve(false, 10)
+            val writer = FragmentedIsoWriter(take.file, listOf(
+                TrackSpec(Codec.Avc(FragmentedIsoWriter.avcC(sps, pps)), 90_000, 1280, 720)),
+                captureStartUnixMs = 1, sync = {})
+            val key = FragmentedIsoWriter.lengthPrefixed(listOf(byteArrayOf(0x65, 1, 2))) { true }
+            repeat(2_100) { writer.add(0, key, it * 1_000_000L, true) }
+            if (clean) writer.close()
+            val clip = if (clean) store.publish(take.id) else store.recover().singleOrNull()
+            assertEquals(take.id, clip?.id)
+            assertEquals(if (clean) IsoClipStore.Status.COMPLETE else IsoClipStore.Status.RECOVERED, clip?.status)
+            assertTrue(store.incompleteIds().isEmpty())
+        }
+    }
+
     @Test fun aCleanTakeCarriesItsRealSpanInTheHeader() {
         val f = temp.newFile("take.mp4")
         write(f, 10)

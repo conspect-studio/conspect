@@ -34,6 +34,8 @@ internal fun verifyLiveReviewState(name: String, facts: ScreenFacts) {
         "interrupted-preview" -> {
             check(screen.noPicture == "Camera preview is off after interruption")
             check(screen.buttons.any { it.slot == Slot.GO_LIVE && it.enabled && !it.hold })
+            val iso = screen.buttons.single { it.slot == Slot.RECORD_ISO }
+            check(!iso.enabled && iso.label == "ISO off" && iso.spokenLabel == "ISO off · requires the camera")
         }
         "studio-identity" -> with(LiveReviewStudioIdentity) {
             val other = otherLiveBroadcast(active, incomingEngine, incomingSource)

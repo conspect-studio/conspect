@@ -27,6 +27,8 @@ import java.util.concurrent.TimeUnit
  * queue is bounded (overflow drops, counted, and fails the take as incomplete). An abrupt end (kill, crash, flat
  * battery) leaves every fsynced fragment; the store cuts the torn tail at recovery. No 4 GB limit on any Android.
  * [finish] ends both streams (EOS), waits for the encoders to drain, and closes the file.
+ * A chosen mic that never delivers does not lose the picture: silence is recorded ([IsoSilenceFill]) and the take is
+ * reported as having lost sound.
  */
 internal class RigIsoRecorder(
     private val file: File,
@@ -78,7 +80,12 @@ internal class RigIsoRecorder(
     /** Queue time per video pts, for the encoder's own latency (input queued to output out): [MediaStages]. */
     private val queuedNs = HashMap<Long, Long>()
     private val pendingPcm = IsoPcmQueue<Pair<ShortArray, Long>>()
-    private val audioDrain = IsoAudioDrain(pendingPcm, ::queueAudioBlock, ::endAudio)
+    private val silence = IsoSilenceFill()
+    private val audioDrain = IsoAudioDrain(pendingPcm, ::queueAudioBlock, ::endAudio) {
+        silence.next()?.let { ShortArray(LiveAudioEncoder.BLOCK) to it }
+    }
+    /** Under [mux]: the file is closing, so a late format must not open a writer. */
+    private var fileSealed = false
     private var videoTrack = -1
     private var audioTrack = -1
     private var muxing = false
@@ -86,7 +93,7 @@ internal class RigIsoRecorder(
     private val early = IsoStartupSamples<Triple<Boolean, ByteArray, MediaCodec.BufferInfo>>()
     val aacDropped: Long get() = early.audioDropped
     val startupComplete: Boolean get() = early.complete
-    val soundLost: Boolean get() = pcmDropped > 0 || early.soundLost
+    val soundLost: Boolean get() = pcmDropped > 0 || early.soundLost || silence.used
     private var lastAudioUs = -1L
     /** Linearizes PCM post admission with finish's barrier post. */
     private val pcmAdmission = Any()
@@ -125,6 +132,9 @@ internal class RigIsoRecorder(
     /** Samples the file thread has taken into the writer (progress between fragments). */
     @Volatile var written = 0L
         private set
+    @Volatile var pictureGap = false
+        private set
+    @Volatile private var lastEncodedPictureMs: Long? = null
     /** Picture time of the last keyframe out of the encoder, and of the last sync-frame request. */
     private var lastKeyUs = Long.MIN_VALUE
     private var syncAskedUs = Long.MIN_VALUE
@@ -277,6 +287,7 @@ internal class RigIsoRecorder(
             if (lastPcmEndUs != Long.MIN_VALUE) pcmGapMaxUs = maxOf(pcmGapMaxUs, ptsUs - lastPcmEndUs)
             lastPcmEndUs = ptsUs + pcm.size * 1_000_000L / LiveAudioEncoder.RATE
             audioHandler.post {
+                if (!silence.mic(ptsUs)) return@post
                 if (pendingPcm.offer(pcm to ptsUs)) pcmDropped++
                 audioDrain.pcmPosted()
             }
@@ -315,6 +326,7 @@ internal class RigIsoRecorder(
                 // AAC PTS must not go backwards in the file: a repeated stamp is nudged by 1 µs.
                 if (!isVideo) { if (info.presentationTimeUs <= lastAudioUs) info.presentationTimeUs = lastAudioUs + 1; lastAudioUs = info.presentationTimeUs }
                 val bytes = ByteArray(info.size); buf.position(info.offset); buf.get(bytes)
+                if (isVideo && audio != null && silence.picture(info.presentationTimeUs)) audioHandler.post { pullSilence() }
                 if (isVideo) keyCadence(info.presentationTimeUs, info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0)
                 if (isVideo) synchronized(queuedNs) { queuedNs.remove(info.presentationTimeUs) }
                     ?.let { MediaStages.frames.add("iso_encode", System.nanoTime() - it) }
@@ -345,7 +357,10 @@ internal class RigIsoRecorder(
     }
 
     private fun counted(isVideo: Boolean, size: Int) {
-        if (isVideo) videoSamples++ else audioSamples++
+        if (isVideo) {
+            videoSamples++
+            lastEncodedPictureMs = android.os.SystemClock.elapsedRealtime()
+        } else audioSamples++
         bytes += size
     }
 
@@ -367,7 +382,8 @@ internal class RigIsoRecorder(
                 val data = if (isVideo) FragmentedIsoWriter.lengthPrefixed(FragmentedIsoWriter.annexB(java.nio.ByteBuffer.wrap(bytes))) { n ->
                     val t = n[0].toInt() and 0x1f; t != 7 && t != 8 && t != 9
                 } else bytes
-                w.add(if (isVideo) 0 else 1, data, ptsUs, key)
+                if (!w.add(if (isVideo) 0 else 1, data, ptsUs, key)) return@post
+                if (isVideo) pictureGap = w.pictureGap
                 written++
                 fragments = w.fragments
             } catch (e: Throwable) {
@@ -383,7 +399,7 @@ internal class RigIsoRecorder(
     private fun formatReady(isVideo: Boolean, format: MediaFormat) = synchronized(mux) {
         try {
             if (isVideo) { videoFormat = format; videoTrack = 0 } else { audioFormat = format; audioTrack = 1 }
-            if (videoTrack >= 0 && (audio == null || audioTrack >= 0) && !muxing) {
+            if (videoTrack >= 0 && (audio == null || audioTrack >= 0) && !muxing && !fileSealed) {
                 val tracks = trackSpecs(checkNotNull(videoFormat), audioFormat)
                 val opened = java.util.concurrent.CountDownLatch(1)
                 var openError: Exception? = null
@@ -457,18 +473,29 @@ internal class RigIsoRecorder(
     }
 
     /** Audio-handler confined. */
+    private fun pullSilence() {
+        audioDrain.pcmPosted()
+        if (audioDrain.complete) audioDrainLatch?.countDown()
+    }
+
+    /** Audio-handler confined. */
     private fun finishAudioDrain(done: CountDownLatch) {
         audioDrainLatch = done
+        silence.finishing()
         audioDrain.finish()
         if (audioDrain.complete) done.countDown()
     }
 
     /**
      * Ends the take: no more input, end-of-stream into both encoders, wait for them to drain (bounded), close the
-     * file. Returns true when the file was closed cleanly (last fragment fsynced) with at least one video sample. Blocking:
-     * call off the rig and camera threads.
+     * file. Blocking (bounded): call off the rig and camera threads.
+     *
+     * [onClosed] runs once, on the file thread, after the writer is closed: publish the file only from there, never
+     * because this call returned (a slow disk can outlast the wait; a hung one never calls). It must not block.
+     * `clean` means the last fragment was fsynced with at least one video sample and both encoders drained.
      */
-    fun finish(timeoutMs: Long = 3_000): Boolean {
+    fun finish(timeoutMs: Long = 3_000, onClosed: (clean: Boolean) -> Unit) {
+        val stopRequestedMs = android.os.SystemClock.elapsedRealtime()
         val drainLatch = CountDownLatch(1)
         synchronized(pcmAdmission) {
             accepting = false
@@ -496,19 +523,23 @@ internal class RigIsoRecorder(
         audioStopped.await(timeoutMs, TimeUnit.MILLISECONDS)
         thread.quitSafely()
         audioThread.quitSafely()
+        synchronized(mux) { fileSealed = true }
         // The file thread runs after every queued sample: the last fragment, fsynced.
-        val closed = CountDownLatch(1)
-        var ok = false
-        fileHandler.post {
+        // A slow disk may need longer than the encoders: the queue is at most MAX_QUEUED bytes.
+        closeThenReport(fileHandler, timeoutMs + 5_000, {
             val w = writer
-            ok = w != null && videoSamples > 0 && runCatching { w.close() }.isSuccess
+            val ok = w != null && videoSamples > 0 && runCatching { w.close() }.isSuccess
             if (w != null) fragments = w.fragments
             writer = null
-            closed.countDown()
+            ok && !failed && drained && audioWasDrained
+        }) { clean ->
+            pictureGap = pictureGap || hasTrailingPictureGap(lastEncodedPictureMs, stopRequestedMs)
+            fileThread.quitSafely()
+            onClosed(clean)
         }
-        // A slow disk may need longer than the encoders: the queue is at most MAX_QUEUED bytes.
-        closed.await(timeoutMs + 5_000, TimeUnit.MILLISECONDS)
-        fileThread.quitSafely()
-        return ok && !failed && drained && audioWasDrained
     }
 }
+
+/** Allow jitter at 2 fps. Measure from the stop request, not from the end of codec or disk drain. */
+internal fun hasTrailingPictureGap(lastPictureMs: Long?, stopRequestedMs: Long): Boolean =
+    lastPictureMs == null || stopRequestedMs - lastPictureMs >= 1_000L

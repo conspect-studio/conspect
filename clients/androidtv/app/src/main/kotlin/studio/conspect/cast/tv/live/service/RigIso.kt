@@ -65,6 +65,7 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
         override val fileBytes: Long get() = rec.fileBytes
         override val storageFreeBytes: Long get() = rec.storageFreeBytes
         override val written: Long get() = rec.written
+        override val picturesEncoded: Long get() = rec.videoSamples
         override val fragments: Int get() = rec.fragments
         override var onFault: (() -> Unit)?
             get() = fault.listener
@@ -74,16 +75,24 @@ internal class RigIso(private val context: Context, private val cameraOf: () -> 
             "audio_out:${rec.audioSamples};file_drops:${rec.fileDrops};pcm_in:${rec.pcmIn};pcm_dropped:${rec.pcmDropped};" +
             "pcm_gap_max_ms:${rec.pcmGapMaxUs / 1000};aac_dropped:${rec.aacDropped}"
         override val soundLost: Boolean get() = rec.soundLost
-        override fun close(status: studio.conspect.cast.tv.iso.store.IsoClipStore.Status) {
-            val ok = rec.finish()
-            // Lead (run 9e82f26c): a dropped sound block is reported in the take's status, never only counted. The
-            // take is kept, published as incomplete (INTERRUPTED: "parts may be missing"), like a standalone take
-            // without mic coverage.
-            if (rec.pcmDropped > 0) android.util.Log.w("RigIso", "ISO sound blocks dropped=${rec.pcmDropped} of ${rec.pcmIn}")
-            if (rec.aacDropped > 0) android.util.Log.w("RigIso", "ISO startup AAC samples dropped=${rec.aacDropped}")
+        override fun close(status: studio.conspect.cast.tv.iso.store.IsoClipStore.Status) = close(status) {}
+
+        override fun close(status: studio.conspect.cast.tv.iso.store.IsoClipStore.Status, onPublished: (Boolean) -> Unit) {
             val done = CountDownLatch(1)
-            val publishStatus = isoPublicationStatus(status, ok, rec.startupComplete, rec.soundLost)
-            main.post { controller.publishForRig(id, publishStatus) { done.countDown() } }
+            rec.finish { clean ->
+                // Only the file-thread acknowledgement permits publication. A timed-out waiter
+                // cannot rename or repair a file that the writer still owns.
+                if (rec.pcmDropped > 0) android.util.Log.w("RigIso", "ISO sound blocks dropped=${rec.pcmDropped} of ${rec.pcmIn}")
+                if (rec.aacDropped > 0) android.util.Log.w("RigIso", "ISO startup AAC samples dropped=${rec.aacDropped}")
+                val publishStatus = isoPublicationStatus(status, clean, rec.startupComplete, rec.soundLost, rec.pictureGap)
+                main.post {
+                    controller.publishForRig(id, publishStatus) { result ->
+                        val published = result.getOrNull() != null
+                        if (!published) LiveNotifications.reportIsoSaveFailure(context.applicationContext)
+                        try { onPublished(published) } finally { done.countDown() }
+                    }
+                }
+            }
             done.await(10, TimeUnit.SECONDS)
         }
     }

@@ -223,7 +223,8 @@ class LiveScreenModelTest {
         assertEquals("Camera off", none.noPicture)
         assertFalse(slot(none, Slot.GO_LIVE).enabled)
         assertEquals("Camera and mic off · turn one on to go live", none.info!!.right)
-        assertEquals("ISO needs the camera", slot(none, Slot.RECORD_ISO).label)
+        assertEquals("ISO off", slot(none, Slot.RECORD_ISO).label)
+        assertEquals("ISO off · requires the camera", slot(none, Slot.RECORD_ISO).spokenLabel)
         assertFalse(slot(none, Slot.RECORD_ISO).enabled)
         // Mic alone is a valid send: Go live stays on, and the row says what is sent.
         val micOnly = LiveScreenModel.screen(idle.copy(cameraProblem = "Camera in use by another app"))

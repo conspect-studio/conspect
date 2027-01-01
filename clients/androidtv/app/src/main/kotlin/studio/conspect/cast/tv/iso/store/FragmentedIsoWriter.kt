@@ -55,12 +55,16 @@ internal class FragmentedIsoWriter(
     private var startUs = Long.MIN_VALUE
     private var openSinceUs = Long.MIN_VALUE
     private val video = tracks.indexOfFirst { it.codec !is Codec.Aac }
+    // Allow jitter at 2 fps; beyond two nominal periods leave a timeline gap.
+    private val maxPictureUs = 1_000_000L
     var fragments = 0
         private set
     var bytes = 0L
         private set
     /** Samples refused because they went backwards in time on their track (counted, never written). */
     var regressions = 0
+        private set
+    var pictureGap = false
         private set
     private var closed = false
 
@@ -81,8 +85,8 @@ internal class FragmentedIsoWriter(
     private val beforeStartMax = 512
 
     /**
-     * One encoded sample of [track], on the writer thread. A video keyframe at least [fragmentUs] after the open
-     * fragment began (audio only: any sample past it) first writes and fsyncs that fragment. Returns false when the
+     * One encoded sample of [track], on the writer thread. Either track can force a durable cut when the
+     * keyframe is late. Returns false when the
      * sample is refused: before the first video keyframe, or not after the track's previous sample.
      */
     fun add(track: Int, data: ByteArray, ptsUs: Long, key: Boolean): Boolean {
@@ -111,8 +115,16 @@ internal class FragmentedIsoWriter(
         }
         if (ptsUs < startUs) { regressions++; return false }
         if (openSinceUs == Long.MIN_VALUE) openSinceUs = ptsUs
-        val cut = if (video >= 0) track == video && key && ptsUs - openSinceUs >= fragmentUs
-            else ptsUs - openSinceUs >= fragmentUs
+        // Prefer a sync point, but bound the uncommitted tail even without a camera.
+        // A fragment is not a decoder reset: dependent frames retain their earlier
+        // references in the file and their non-sync sample flags in the next trun.
+        val elapsed = ptsUs - openSinceUs
+        // A trun has no per-sample start time. Resume after an outage in a new tfdt,
+        // even when the most recent audio-only cut was less than fragmentUs ago.
+        val resume = track == video && last != Long.MIN_VALUE && ptsUs - last > maxPictureUs
+        if (resume) pictureGap = true
+        val cut = resume || (elapsed >= fragmentUs && (track != video || key ||
+            elapsed - fragmentUs >= minOf(fragmentUs / 2, 500_000L)))
         if (cut) {
             writeFragment(nextUs = { t -> if (t == track) ptsUs else null })
             openSinceUs = ptsUs
@@ -124,7 +136,8 @@ internal class FragmentedIsoWriter(
     /** Clean end: the last fragment, fsynced. The file is complete. */
     fun close() {
         if (closed) return
-        try { writeFragment(nextUs = { null }) } finally { closed = true; out.close() }
+        closed = true
+        try { writeFragment(nextUs = { null }) } finally { out.close() }
         // The real span into mvhd/tkhd/mdhd/mehd: Android's MediaExtractor gives no duration without it.
         IsoFragments.patchDurations(file)
     }
@@ -142,13 +155,23 @@ internal class FragmentedIsoWriter(
             if (p.samples.isEmpty()) continue
             val ts = tracks[i].timescale
             val nextPts = nextUs(i)
-            val list = p.samples.mapIndexed { k, s ->
+            // An audio-triggered cut does not tell us the next picture's PTS. Keep one
+            // unresolved picture until its successor arrives, even across audio-only cuts.
+            val count = if (i == video && nextPts == null && !closed) p.samples.size - 1 else p.samples.size
+            if (count == 0) continue
+            val list = List(count) { k ->
+                val s = p.samples[k]
                 val nextUs = if (k + 1 < p.samples.size) p.samples[k + 1].ptsUs else nextPts
-                val d = if (nextUs != null) ticks(nextUs - startUs, ts) - ticks(s.ptsUs - startUs, ts)
-                    else p.lastDurationTicks.takeIf { it > 0 } ?: defaultDuration(i)
+                val d = when {
+                    i == video && nextUs != null && nextUs - s.ptsUs > maxPictureUs ->
+                        p.lastDurationTicks.takeIf { it > 0 } ?: defaultDuration(i)
+                    nextUs != null -> ticks(nextUs - startUs, ts) - ticks(s.ptsUs - startUs, ts)
+                    i == video -> p.lastDurationTicks.takeIf { it > 0 } ?: defaultDuration(i)
+                    else -> defaultDuration(i)
+                }
+                if (i == video && nextUs != null && nextUs - s.ptsUs <= maxPictureUs) p.lastDurationTicks = maxOf(1L, d)
                 s to maxOf(1L, d)
             }
-            p.lastDurationTicks = list.last().second
             trafs += i to list
         }
         if (trafs.isEmpty()) return
@@ -169,7 +192,7 @@ internal class FragmentedIsoWriter(
         for ((i, l) in trafs) {
             for ((s, _) in l) writeRaw(s.data)
             lastWrittenUs[i] = l.last().first.ptsUs
-            pending[i].samples.clear()
+            pending[i].samples.subList(0, l.size).clear()
         }
         check(position > moofStart)
         out.flush()

@@ -30,6 +30,22 @@ internal object LiveNotifications {
     const val ID_ALERT = 1071
     const val ID_SIGNIN = 1073
     const val ID_EVENT = 1072
+    private const val ID_ISO_SAVE_FAILURE = 1074
+    const val ISO_SAVE_FAILURE = "ISO save did not finish · check the library after reopening the app"
+
+    /** Publication can finish after the Live service and its notification have gone away. */
+    fun reportIsoSaveFailure(context: Context) {
+        android.util.Log.w("RigIso", "ISO publication failed")
+        runCatching {
+            channels(context)
+            val manager = context.getSystemService(NotificationManager::class.java)
+            if (manager != null && manager.areNotificationsEnabled()) {
+                manager.notify(ID_ISO_SAVE_FAILURE, isoFailed(context, ISO_SAVE_FAILURE))
+            } else {
+                android.widget.Toast.makeText(context, ISO_SAVE_FAILURE, android.widget.Toast.LENGTH_LONG).show()
+            }
+        }.onFailure { android.util.Log.w("RigIso", "ISO save alert unavailable: ${it.javaClass.simpleName}") }
+    }
 
     fun channels(context: Context) {
         if (Build.VERSION.SDK_INT < 26) return

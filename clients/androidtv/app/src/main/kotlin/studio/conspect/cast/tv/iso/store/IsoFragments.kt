@@ -30,13 +30,15 @@ internal object IsoFragments {
     data class Box(val type: Int, val offset: Long, val size: Long, val header: Int)
 
     /** The scan of one file: its whole top-level boxes, where whole boxes end, and whether a torn box follows. */
-    data class Layout(val boxes: List<Box>, val wholeEnd: Long, val length: Long) {
-        val torn: Boolean get() = wholeEnd < length
+    data class Layout(val boxes: List<Box>, val wholeEnd: Long, val length: Long, val scanLimited: Boolean) {
+        val torn: Boolean get() = !scanLimited && wholeEnd < length
         val fragmented: Boolean get() = boxes.any { it.type == MOOV } && boxes.any { it.type == MOOF }
     }
 
+    const val MAX_TOP_LEVEL_BOXES = 1_000_000
+
     /** Top-level boxes, stopping at the first one that does not fit in the file (a torn tail). Never throws on data. */
-    fun scan(channel: FileChannel, maxBoxes: Int = 1_000_000): Layout {
+    fun scan(channel: FileChannel, maxBoxes: Int = MAX_TOP_LEVEL_BOXES): Layout {
         val length = channel.size()
         val head = ByteBuffer.allocate(16)
         val boxes = ArrayList<Box>()
@@ -64,7 +66,7 @@ internal object IsoFragments {
             boxes += Box(type, offset, size, header)
             offset += size
         }
-        return Layout(boxes, offset, length)
+        return Layout(boxes, offset, length, scanLimited = offset < length && boxes.size >= maxBoxes)
     }
 
     private fun readFully(channel: FileChannel, buf: ByteBuffer, at: Long): Boolean {
@@ -83,7 +85,7 @@ internal object IsoFragments {
      */
     fun lastCompleteFragmentEnd(layout: Layout, hasMvex: Boolean): Long {
         val b = layout.boxes
-        if (!hasMvex || b.none { it.type == MOOV }) return -1
+        if (layout.scanLimited || !hasMvex || b.none { it.type == MOOV }) return -1
         var end = -1L
         var moofSeen = false
         for (box in b) {
@@ -166,6 +168,7 @@ internal object IsoFragments {
      * falling back to tfhd / trex defaults). Null when the file is not a fragmented movie. Never throws on data.
      */
     fun durations(ch: FileChannel, layout: Layout = scan(ch)): Durations? {
+        if (layout.scanLimited) return null
         val moov = layout.boxes.firstOrNull { it.type == MOOV } ?: return null
         val mvex = child(ch, moov.offset + moov.header, moov.offset + moov.size, MVEX) ?: return null
         val mvhd = child(ch, moov.offset + moov.header, moov.offset + moov.size, fourcc("mvhd")) ?: return null
@@ -262,9 +265,9 @@ internal object IsoFragments {
      * Cuts a torn tail back to the last whole fragment (fsynced). Null when the file is not a fragmented movie with
      * at least one whole fragment; then nothing is changed.
      */
-    fun truncateToFragments(file: File): Repair? = RandomAccessFile(file, "rw").use { raf ->
+    fun truncateToFragments(file: File, maxBoxes: Int = MAX_TOP_LEVEL_BOXES): Repair? = RandomAccessFile(file, "rw").use { raf ->
         val ch = raf.channel
-        val layout = scan(ch)
+        val layout = scan(ch, maxBoxes)
         if (!layout.fragmented) return null
         val end = lastCompleteFragmentEnd(layout, hasMvex(ch, layout))
         if (end <= 0) return null
@@ -274,5 +277,5 @@ internal object IsoFragments {
             ch.force(true)
         }
         Repair(end, cut, layout.boxes.count { it.type == MOOF && it.offset < end })
-    }.also { if (it != null) patchDurations(file) }
+    }.also { patchDurations(file) }
 }

@@ -21,6 +21,10 @@ internal class IsoGrowth(private val startMs: Long, recovering: Boolean = false)
     private var lastWritten = 0L
     private var grewAtMs = startMs
     private var wroteAtMs = startMs
+    private var lastPictures = 0L
+    private var pictureAtMs = startMs
+    var pictureLost = false
+        private set
     private var awaitingFragment = recovering
     @Volatile var stalled = recovering
         private set
@@ -34,13 +38,20 @@ internal class IsoGrowth(private val startMs: Long, recovering: Boolean = false)
      * [STALL_MS] with neither the file nor the writer moving, or [FLUSH_MS] with the file not growing at all.
      * Returns true exactly when a stall starts.
      */
-    fun sample(nowMs: Long, bytesOnDisk: Long, written: Long, fragments: Int = 0): Boolean {
+    fun sample(nowMs: Long, bytesOnDisk: Long, written: Long, fragments: Int = 0, pictures: Long? = null): Boolean {
+        // AAC-only fragments still reach disk during camera loss. Count accepted video separately.
+        if (pictures != null && pictures > lastPictures) {
+            lastPictures = pictures
+            pictureAtMs = nowMs
+        }
+        val cameraStalled = pictures != null && nowMs - pictureAtMs >= if (lastPictures == 0L) START_MS else STALL_MS
+        if (cameraStalled) pictureLost = true
         val grew = bytesOnDisk > lastBytes
         if (bytesOnDisk > lastBytes) { lastBytes = bytesOnDisk; grewAtMs = nowMs }
         if (written > lastWritten) { lastWritten = written; wroteAtMs = nowMs }
         val moved = maxOf(grewAtMs, wroteAtMs)
         val limit = if (lastBytes == 0L && lastWritten == 0L) START_MS else STALL_MS
-        val now = nowMs - moved >= limit || (lastBytes > 0 && nowMs - grewAtMs >= FLUSH_MS)
+        val now = cameraStalled || nowMs - moved >= limit || (lastBytes > 0 && nowMs - grewAtMs >= FLUSH_MS)
         // A replacement file's header or buffered samples alone do not prove recovery.
         if (!now) {
             if (awaitingFragment) {

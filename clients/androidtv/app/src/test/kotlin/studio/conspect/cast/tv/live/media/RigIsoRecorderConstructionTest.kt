@@ -36,7 +36,7 @@ class RigIsoRecorderConstructionTest {
             stamp = { it / 1_000 }, onError = { throw AssertionError("onError from a failed construction", it) },
             hooks = probe)
         // If a regression bypasses the injected failure, do not leave the unexpectedly live recorder behind.
-        recorder.finish()
+        recorder.finish {}
     }.exceptionOrNull()
 
     private fun assertNoThreadsLeft(before: Set<Thread>) {

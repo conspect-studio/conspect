@@ -7,9 +7,22 @@ import org.junit.rules.TemporaryFolder
 import studio.conspect.cast.tv.iso.store.IsoClipStore
 import studio.conspect.cast.tv.iso.store.IsoClipStore.Status
 import studio.conspect.cast.tv.live.media.IsoStartupSamples
+import studio.conspect.cast.tv.live.media.hasTrailingPictureGap
 
 class IsoPublicationTest {
     @get:Rule val folder = TemporaryFolder()
+
+    @Test fun trailingCameraLossUsesTheStopRequestNotTheEndOfDrain() {
+        assertTrue(hasTrailingPictureGap(null, 5_000))
+        assertTrue(hasTrailingPictureGap(4_000, 5_000))
+        assertFalse(hasTrailingPictureGap(4_400, 5_000)) // jitter at two frames per second
+        assertFalse(hasTrailingPictureGap(5_050, 5_000)) // final picture arrived during drain
+    }
+
+    @Test fun aRecoveredCameraGapMakesACleanCloseInterrupted() {
+        assertEquals(Status.INTERRUPTED, isoPublicationStatus(Status.COMPLETE, finished = true,
+            startupComplete = true, soundLost = false, pictureGap = true))
+    }
 
     @Test fun libraryRetainsInterruptedStatusAfterStartupLossOnEitherTrack() {
         val store = IsoClipStore(folder.root, reserveBytes = 0, usableBytes = { Long.MAX_VALUE },

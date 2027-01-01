@@ -7,6 +7,17 @@ import org.junit.Test
 
 /** Lead: iso=true only while bytes on disk grow; 3 s without growth is a problem, said once, cleared by growth. */
 class IsoGrowthTest {
+    @Test fun audioOnlyGrowthCannotHideCameraLossOrClearItOnTheNextAudioFragment() {
+        val g = IsoGrowth(0)
+        for (t in 1..6) {
+            assertEquals(t == 4, g.sample(t * 1_000L, t * 1024L, t * 50L, fragments = t, pictures = 2L))
+            assertEquals(t >= 4, g.stalled)
+        }
+        assertFalse(g.sample(7_000, 7168, 350, fragments = 7, pictures = 3L))
+        assertFalse(g.stalled)
+        assertTrue(g.pictureLost)
+    }
+
     @Test fun repeatedReopensCannotEraseAnUnresolvedWriteAlarm() {
         repeat(12) {
             val g = IsoGrowth(0, recovering = true)

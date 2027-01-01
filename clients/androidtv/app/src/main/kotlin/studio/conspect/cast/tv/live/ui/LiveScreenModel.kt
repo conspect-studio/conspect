@@ -222,10 +222,9 @@ internal object LiveScreenModel {
             else if (live) Button(Slot.RECORD_ISO, "ISO off", enabled = false, icon = Icon.RECORD,
                 spokenLabel = if (lowSpace) "ISO off · not enough free space · cannot start while live"
                     else "ISO off · cannot start while live")
-            else Button(Slot.RECORD_ISO, when {
-                cameraOk -> "Record ISO"
-                else -> "ISO needs the camera"
-            }, enabled = cameraOk, icon = Icon.RECORD),
+            else if (!cameraOk) Button(Slot.RECORD_ISO, "ISO off", enabled = false, icon = Icon.RECORD,
+                spokenLabel = "ISO off · requires the camera")
+            else Button(Slot.RECORD_ISO, "Record ISO", icon = Icon.RECORD),
             Button(Slot.MIC, when {
                 !f.micWanted -> "Mic off"
                 f.inCall -> "Mic in call"

@@ -54,6 +54,8 @@ internal class IsoAudioDrain<T>(
     private val queue: IsoPcmQueue<T>,
     private val consume: (T, Int) -> Unit,
     private val end: (Int) -> Unit,
+    /** Pulled for a free input when nothing is queued ([IsoSilenceFill]); not used after [timeout]. */
+    private val fill: () -> T? = { null },
 ) {
     private val free = ArrayDeque<Int>()
     private var ending = false
@@ -78,7 +80,10 @@ internal class IsoAudioDrain<T>(
     }
 
     private fun advance() {
-        while (free.isNotEmpty() && queue.isNotEmpty()) consume(queue.removeFirst(), free.removeFirst())
+        while (free.isNotEmpty() && !eosQueued) {
+            val block = (if (queue.isNotEmpty()) queue.removeFirst() else if (timedOut) null else fill()) ?: break
+            consume(block, free.removeFirst())
+        }
         if (ending && !timedOut && queue.isNotEmpty()) return
         if (ending && !eosQueued && free.isNotEmpty()) {
             eosQueued = true

@@ -25,7 +25,9 @@ internal fun completeIsoContainer(channel: FileChannel): Boolean {
     var hasMedia = false
     var boxes = 0
     while (offset < length) {
-        if (++boxes > 4096 || length - offset < 8 || !readHeader(offset)) return false
+        // Match the fragment scanner's work bound; 4096 boxes reject an ordinary long take.
+        if (++boxes > studio.conspect.cast.tv.iso.store.IsoFragments.MAX_TOP_LEVEL_BOXES ||
+            length - offset < 8 || !readHeader(offset)) return false
         var size = header.int.toLong() and 0xffffffffL
         val type = header.int
         val extended = size == 1L

@@ -118,6 +118,10 @@ internal class LiveRig(
         fun pcm(block: ShortArray, us: Long)
         /** Blocking: closes the file and publishes it. Called off the rig thread. */
         fun close(status: IsoClipStore.Status)
+        fun close(status: IsoClipStore.Status, onPublished: (Boolean) -> Unit) {
+            close(status)
+            onPublished(true)
+        }
         val framesDropped: Long
         val bytes: Long
         /** The take's size on disk now (what [isoRecording] is judged by, with [written]). */
@@ -126,6 +130,7 @@ internal class LiveRig(
         val storageFreeBytes: Long? get() = null
         /** Samples the file thread has taken into the take (progress between fragments). */
         val written: Long get() = fileBytes
+        val picturesEncoded: Long? get() = null
         /** Completed, synced media fragments. The file header does not count. */
         val fragments: Int get() = 0
         /** Sound was lost from the take (a mic block dropped): shown at once, and the take is published incomplete. */
@@ -170,11 +175,14 @@ internal class LiveRig(
             return
         }
         val fragments = take.fragments
-        if (g.sample(nowMs(), take.fileBytes, take.written, fragments)) {
+        if (g.sample(nowMs(), take.fileBytes, take.written, fragments, take.picturesEncoded)) {
             isoProblem = writeProblem
             android.util.Log.w("LiveRig", "iso stalled bytes=${take.fileBytes} written=${take.written} ${take.stats}")
             onIsoStalled?.invoke(); onChanged()
-        } else if (!g.stalled && isoProblem == writeProblem) { isoProblem = null; onChanged() }
+        } else if (!g.stalled && isoProblem == writeProblem) {
+            isoProblem = if (g.pictureLost) "ISO video has gaps · the take is incomplete" else null
+            onChanged()
+        }
         // Every 5 s: the take's counters, for the emulator rounds that have no instrumentation (iso-kill, headroom).
         take.flushPressure() // Only the service watchdog logs; a killed process cannot run normal teardown.
         if (++isoTicks % 5 == 0) android.util.Log.i("LiveRig", "iso stats ${take.stats}")
@@ -209,9 +217,19 @@ internal class LiveRig(
             onChanged()
             return
         }
+        val finalStatus = if (growth?.pictureLost == true) IsoClipStore.Status.INTERRUPTED else status
         iso = null
         growth = null
-        Thread({ take.close(status); h.post { onChanged() } }, "rig-iso-close").start()
+        Thread({
+            take.close(finalStatus) { published ->
+                h.post {
+                    if (!published && iso == null && !isoLifecycle.wanted) {
+                        isoProblem = LiveNotifications.ISO_SAVE_FAILURE
+                    }
+                    onChanged()
+                }
+            }
+        }, "rig-iso-close").start()
         if (publisher == null) stopAll()
         else if (venc == null) stopCamera()
         else if (cameraOn) { stopCamera(); startVideo() }

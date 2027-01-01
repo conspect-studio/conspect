@@ -276,4 +276,104 @@ class FragmentedIsoWriterTest {
             w.close()
         } finally { dir.deleteRecursively() }
     }
+
+    @Test fun audioCutsPreserveSlowPicturesAndDoNotStretchTheLastPictureAcrossAnOutage() {
+        val file = Files.createTempFile("slow-camera", ".mp4").toFile()
+        try {
+            val writer = FragmentedIsoWriter(file, listOf(
+                TrackSpec(Codec.Avc(byteArrayOf(1, 2, 3, 4)), 90_000, 320, 180),
+                TrackSpec(Codec.Aac(byteArrayOf(0x11, 0x88.toByte()), 48_000, 1, 128_000), 48_000)),
+                fragmentUs = 300_000, captureStartUnixMs = 0, sync = {})
+            assertTrue(writer.add(0, byteArrayOf(1), 0, true))
+            for (i in 1..300) {
+                assertTrue(writer.add(1, byteArrayOf(2), i * 20_000L, true))
+                if (i in 10..105 && i % 5 == 0) {
+                    assertTrue(writer.add(0, byteArrayOf(1), i * 20_000L - 100_000, false))
+                }
+            }
+            assertTrue(writer.fragments >= 19)
+            assertTrue(!writer.pictureGap)
+            assertTrue(writer.add(0, byteArrayOf(1), 6_000_000, true))
+            assertTrue(writer.pictureGap)
+            writer.close()
+            RandomAccessFile(file, "r").use { raf ->
+                val layout = IsoFragments.scan(raf.channel)
+                val starts = mutableListOf<Long>()
+                for (box in layout.boxes.filter { it.type == 0x6d6f6f66 }) {
+                    raf.seek(box.offset + 8)
+                    val end = box.offset + box.size
+                    while (raf.filePointer < end) {
+                        val next = raf.filePointer + raf.readInt()
+                        if (raf.readInt() == 0x74726166) { // traf: tfhd, tfdt and trun
+                            raf.skipBytes(12)
+                            if (raf.readInt() == 1) {
+                                raf.skipBytes(12)
+                                var pts = raf.readLong()
+                                raf.skipBytes(12)
+                                val count = raf.readInt()
+                                raf.skipBytes(4)
+                                repeat(count) {
+                                    starts += pts
+                                    val duration = raf.readInt()
+                                    if (pts < 540_000L) assertEquals(9_000, duration)
+                                    raf.skipBytes(4)
+                                    assertEquals(if (pts == 0L || pts == 540_000L) 0x02000000 else 0x01010000, raf.readInt())
+                                    pts += duration
+                                }
+                            }
+                        }
+                        raf.seek(next)
+                    }
+                }
+                assertEquals((0..20).map { it * 9_000L } + 540_000L, starts)
+            }
+        } finally { file.delete() }
+    }
+
+    @Test fun longVideoKeyframeGapDurablyFragmentsBoundedAudioAndRestartsOnKeyframe() {
+        val dir = Files.createTempDirectory("fiso-outage").toFile()
+        try {
+            val file = File(dir, "outage.mp4")
+            val syncs = ArrayList<Long>()
+            val writer = FragmentedIsoWriter(file, listOf(
+                TrackSpec(Codec.Avc(byteArrayOf(1, 2, 3, 4)), 90_000, 320, 180),
+                TrackSpec(Codec.Aac(byteArrayOf(0x11, 0x88.toByte()), 48_000, 1, 128_000), 48_000)),
+                fragmentUs = 100_000, captureStartUnixMs = 0,
+                sync = { syncs += file.length(); it.fd.sync() })
+
+            // Audio leads by half a second. Sparse sync frames must not remove dependent pictures.
+            assertTrue(writer.add(0, byteArrayOf(0x65), 0, key = true))
+            for (i in 1..50) assertTrue(writer.add(1, byteArrayOf(1), i * 10_000L, key = true))
+            for (i in 1..600) {
+                val ptsUs = i * 10_000L
+                if (i <= 550) assertTrue(writer.add(1, byteArrayOf(i.toByte()), ptsUs + 500_000, key = true))
+                assertTrue("lost picture $i", writer.add(0, byteArrayOf(0x41), ptsUs, key = false))
+            }
+            // A recovery keyframe is accepted and starts video again; following P-frame belongs to the new GOP.
+            assertTrue(writer.add(0, byteArrayOf(0x65), 6_010_000, key = true))
+            assertTrue(writer.add(0, byteArrayOf(0x41), 6_020_000, key = false))
+            writer.close()
+
+            RandomAccessFile(file, "r").use { raf ->
+                val layout = IsoFragments.scan(raf.channel)
+                assertEquals("header plus moof/mdat pairs", 2 + writer.fragments * 2, layout.boxes.size)
+                assertTrue("audio outage caused periodic durable writes", syncs.size >= 50)
+                val durations = IsoFragments.durations(raf.channel)!!
+                assertTrue("audio persisted through the outage", durations.trackUs()[2]!! >= 6_000_000L)
+                assertTrue("video restarts at recovery keyframe", durations.trackUs()[1]!! >= 6_020_000L)
+            }
+
+            // A torn suffix after a fully written outage fragment is repairable to a playable prefix.
+            val whole = file.readBytes()
+            val torn = File(dir, "outage-torn.mp4")
+            torn.writeBytes(whole.copyOf(whole.size - 3))
+            val repaired = IsoFragments.truncateToFragments(torn)
+            assertNotNull(repaired)
+            assertTrue(repaired!!.keptBytes < whole.size)
+            RandomAccessFile(torn, "r").use { raf ->
+                assertEquals(raf.channel.size(), IsoFragments.lastCompleteFragmentEnd(
+                    IsoFragments.scan(raf.channel), IsoFragments.hasMvex(raf.channel, IsoFragments.scan(raf.channel))))
+            }
+        } finally { dir.deleteRecursively() }
+    }
 }
