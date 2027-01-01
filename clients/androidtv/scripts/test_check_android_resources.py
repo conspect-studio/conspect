@@ -42,6 +42,7 @@ class ResourceCheckTest(unittest.TestCase):
         self.assertEqual(self.problems('<string name="a">say \\"hi\\"</string>'), [])
 
     def test_escapes(self):
+        self.assertEqual(self.problems(r'<string name="a">\#42</string>'), [])
         self.assertEqual(self.problems('<string name="a">a\\u00A0b\\nc\\@d\\?e</string>'), [])
         self.assertTrue(any('unknown escape' in p for p in self.problems('<string name="a">a\\qb</string>')))
         self.assertTrue(any('unicode' in p for p in self.problems('<string name="a">a\\u00Gb</string>')))
@@ -51,6 +52,7 @@ class ResourceCheckTest(unittest.TestCase):
         self.assertEqual(self.problems('<string name="a">just %s</string>'), [])
         self.assertTrue(any('unnumbered' in p for p in self.problems('<string name="a">%s and %d</string>')))
         self.assertEqual(self.problems('<string name="a" formatted="false">%s and %d</string>'), [])
+        self.assertEqual(self.problems('<string name="a" translatable="false">%s and %d</string>'), [])
 
     def test_duplicate_names(self):
         self.assertTrue(any('defined twice' in p for p in self.problems('<string name="a">x</string><string name="a">y</string>')))

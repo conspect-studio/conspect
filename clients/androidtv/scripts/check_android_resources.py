@@ -6,7 +6,7 @@ of runner time. This catches that class before a push:
   - an apostrophe outside a double-quoted span that has no backslash (aapt2: build error);
   - a bare double quote not wrapping the whole text (aapt2 strips it: the text shown loses it);
   - a backslash escape aapt2 does not know, or a \\u not followed by four hex digits (aapt2: build error);
-  - more than one unnumbered % placeholder in a formatted string (aapt2: build error);
+  - more than one unnumbered % placeholder in a formatted, translatable string (aapt2: build error);
   - a resource name defined twice in the same type (aapt2: build error);
   - R.string / R.drawable references in Kotlin with no such resource (compile error the local Kotlin rig stubs away).
 
@@ -19,7 +19,7 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 
-ESCAPES = set('\'"\\nt@?')
+ESCAPES = set('\'"\\nt@?#')
 UNNUMBERED = re.compile(r'%(?!\d+\$)[-#+ 0,(]*\d*(?:\.\d+)?[a-zA-Z]')
 
 
@@ -96,7 +96,7 @@ def check(src: pathlib.Path) -> list[str]:
                     for t in texts:
                         for p in text_problems(t):
                             problems.append(f'{rel}: {el.tag} {name!r}: {p}')
-                        if el.get('formatted') != 'false':
+                        if el.get('formatted') != 'false' and el.get('translatable') != 'false':
                             for p in placeholder_problems(t):
                                 problems.append(f'{rel}: {el.tag} {name!r}: {p}')
     ref = re.compile(r'(?<![\w.])R\.(string|drawable)\.([A-Za-z0-9_]+)')
