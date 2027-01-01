@@ -9,7 +9,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Lead (#1070, (d)): with real threads, one encoder blocked for 2 s costs the other stream 0 frames and ingest 0
- * skips, for live and for ISO. GL is replaced by the draw callbacks; the threading is the code that ships.
+ * skips, for live and for ISO. Draw callbacks stand in for GL in this fan-out prototype; the current live rig uses YUV.
  */
 class FanOutTest {
     @Test fun liveBlockedFor2sCostsTheIsoNothing() = blocked("live")

@@ -20,8 +20,8 @@ import kotlin.random.Random
 /**
  * #1070 (lead): the ISO must survive an abrupt end. Real H.264/AAC from ffmpeg go through the writer; ffprobe and a
  * strict ffmpeg decode judge the file, whole and after a cut at a random byte (a SIGKILL or a flat battery leaves
- * exactly a prefix: nothing is rewritten). Skipped where ffmpeg is not installed (the CI unit job has no ffmpeg; the
- * emulator round checks the device's own file with inspect_iso).
+ * exactly a prefix: nothing is rewritten). Android CI installs ffmpeg and ffprobe; local runs without either tool skip
+ * these checks. The emulator round checks the device's own file with inspect_iso.
  */
 class FragmentedIsoWriterTest {
     private fun tool(name: String) = listOf("/usr/bin/$name", "/usr/local/bin/$name", "/opt/homebrew/bin/$name")

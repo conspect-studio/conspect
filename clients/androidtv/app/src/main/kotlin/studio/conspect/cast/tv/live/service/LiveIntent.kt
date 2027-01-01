@@ -4,9 +4,8 @@ import org.json.JSONObject
 import java.io.File
 
 /**
- * The user's live intent, persisted so a killed or crashed process can offer "Broadcast interrupted, tap to resume"
- * (owner decision, #1070). Holds no credential and no URL: only ids and what the user chose. Written atomically.
- * Cleared only by the user's explicit stop.
+ * Local broadcast metadata, written atomically. After process death, it lets the app report an interruption without
+ * restarting capture. It holds no credential or URL.
  */
 internal data class LiveIntent(
     val engineId: String,
@@ -68,7 +67,7 @@ internal class LiveIntentStore(private val file: File) {
 
     @Synchronized fun load(): LiveIntent? = if (file.exists()) LiveIntent.parse(file.readText()) else null
 
-    /** The user's explicit stop only. */
+    /** Discard the saved intent when it no longer represents an active or unacknowledged broadcast. */
     @Synchronized fun clear() { file.delete() }
 }
 
