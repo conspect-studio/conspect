@@ -3115,7 +3115,7 @@ def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv
     buckets = []
     if restore and on is not None and after and not clock_problem(restore):
         start = restore['unix_ms'] // 1000 + 1
-        end = (stamps[-1] - restore['offset_ms'] - restore['clock_error_ms']) // 1000
+        end = int((stamps[-1] - restore['offset_ms'] - restore['clock_error_ms']) // 1000)
         jitter = receiver_jitter(recv_seconds or {})
         buckets = [(sec * 1000, min((recv_seconds or {}).get(sec, (0, 0))) > 0) for sec in range(start, end)
                    if not (sec < end - 1 and sec in jitter)]
