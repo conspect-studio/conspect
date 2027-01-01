@@ -407,6 +407,11 @@ internal class LiveRig(
                 if (was != null && v.sequence <= was.sequence) return@post
                 view = v
                 if (was?.leg != v.leg) legChanged(v.leg)
+                fun accepted(status: PublishView?) = status?.sending == true &&
+                    (!wantVideo || status.video) && (!wantAudio || status.audio)
+                if (publisherOwner === owner && accepted(v) && !accepted(was)) {
+                    supervisorEvent(SupEvent.PublishAccepted(nowMs()))
+                }
                 if (publisherOwner === owner && (was?.sending != v.sending || was?.otherDevice != v.otherDevice ||
                         was?.video != v.video || was?.audio != v.audio)) onChanged()
             }

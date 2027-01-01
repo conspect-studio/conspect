@@ -52,14 +52,18 @@ class RefusalTest {
 
     @Test fun aFormatRefusalNeverStepsDownTriesTheOtherFormatOnceThenFindsThePart() {
         val s = sup()
+        s.on(SupEvent.LegLive(LegId.PUBLISH, 0))
         assertEquals(listOf(SupEffect.Reconfigure(Encoding(top, true, VideoFormat.AVC1))), refuse(s, IngestRefusal.UNSUPPORTED_CODEC))
         // Still refused: picture alone (same size, same format).
+        s.on(SupEvent.LegLive(LegId.PUBLISH, 0))
         refuse(s, IngestRefusal.UNSUPPORTED_CODEC)
         assertEquals(Encoding(top, false, VideoFormat.AVC1), s.encoding)
         // Still refused: sound alone. Accepted: so the picture is what is refused.
+        s.on(SupEvent.LegLive(LegId.PUBLISH, 0))
         refuse(s, IngestRefusal.UNSUPPORTED_CODEC)
         assertEquals(Encoding(null, true, VideoFormat.AVC1), s.encoding)
         s.on(SupEvent.LegLive(LegId.PUBLISH, 1_000))
+        s.on(SupEvent.PublishAccepted(1_000))
         assertTrue(Notice.Refused(RefusedPart.PICTURE, IngestRefusal.UNSUPPORTED_CODEC) in s.notices)
         // The picture is tried again later at the SAME size (never a step down for a format refusal).
         val fx = s.on(SupEvent.Tick(1_000 + 120_000))
@@ -70,7 +74,7 @@ class RefusalTest {
         val s = sup()
         refuse(s, IngestRefusal.BAD_CATALOG)                 // other format
         refuse(s, IngestRefusal.BAD_CATALOG)                 // picture alone...
-        s.on(SupEvent.LegLive(LegId.PUBLISH, 500))           // ...accepted: the sound was refused
+        s.on(SupEvent.PublishAccepted(500))           // ...accepted: the sound was refused
         assertEquals(Encoding(top, false, VideoFormat.AVC1), s.encoding)
         assertTrue(Notice.Refused(RefusedPart.SOUND, IngestRefusal.BAD_CATALOG) in s.notices)
         assertFalse(s.notices.any { it is Notice.AudioOnly })
@@ -83,10 +87,11 @@ class RefusalTest {
     @Test fun consumedVideoRetryWhilePublishHeldIsRearmedOnLive() {
         val s = sup()
         repeat(3) { refuse(s, IngestRefusal.UNSUPPORTED_CODEC) }
-        s.on(SupEvent.LegLive(LegId.PUBLISH, 1_000)) // audio-only; picture retry at 121_000
+        s.on(SupEvent.PublishAccepted(1_000)) // audio-only; picture retry at 121_000
         s.on(SupEvent.LegHeld(LegId.PUBLISH, LegFailure.Network("offline"), HoldKind.SESSION, 2_000))
         assertEquals(emptyList<SupEffect>(), s.on(SupEvent.Tick(121_000))) // publish held: deadline consumed
-        assertEquals(listOf(SupEffect.ScheduleTick(200_000)), s.on(SupEvent.LegLive(LegId.PUBLISH, 200_000)))
+        s.on(SupEvent.LegLive(LegId.PUBLISH, 200_000))
+        assertEquals(listOf(SupEffect.ScheduleTick(200_000)), s.on(SupEvent.PublishAccepted(200_000)))
         assertEquals(listOf(SupEffect.Reconfigure(Encoding(top, true, VideoFormat.AVC1))), s.on(SupEvent.Tick(200_000)))
         assertEquals(emptyList<SupEffect>(), s.on(SupEvent.Tick(200_000))) // no duplicate or immediate loop
     }
@@ -134,7 +139,7 @@ class RefusalTest {
         assertEquals(listOf(SupEffect.RenewSession), s.on(SupEvent.Tick(2_010)))
         s.on(SupEvent.Renewed(RenewOutcome.OK, 2_020))
         assertEquals(listOf(SupEffect.ScheduleTick(7_020)), denied(2_021))
-        s.on(SupEvent.LegLive(LegId.PUBLISH, 2_030))
+        s.on(SupEvent.PublishAccepted(2_030))
         assertEquals(listOf(SupEffect.RenewSession), denied(2_031))
     }
 
@@ -153,10 +158,11 @@ class RefusalTest {
         val s = sup()
         refuse(s, IngestRefusal.BAD_CATALOG)
         refuse(s, IngestRefusal.BAD_CATALOG)
-        s.on(SupEvent.LegLive(LegId.PUBLISH, 500)) // picture only; sound retry at 120_500
+        s.on(SupEvent.PublishAccepted(500)) // picture only; sound retry at 120_500
         s.on(SupEvent.LegHeld(LegId.PUBLISH, LegFailure.Network("offline"), HoldKind.SESSION, 1_000))
         assertEquals(emptyList<SupEffect>(), s.on(SupEvent.Tick(120_500)))
-        assertEquals(listOf(SupEffect.ScheduleTick(200_000)), s.on(SupEvent.LegLive(LegId.PUBLISH, 200_000)))
+        s.on(SupEvent.LegLive(LegId.PUBLISH, 200_000))
+        assertEquals(listOf(SupEffect.ScheduleTick(200_000)), s.on(SupEvent.PublishAccepted(200_000)))
         assertEquals(listOf(SupEffect.Reconfigure(Encoding(top, true, VideoFormat.AVC1))), s.on(SupEvent.Tick(200_000)))
         assertEquals(emptyList<SupEffect>(), s.on(SupEvent.Tick(200_000)))
     }

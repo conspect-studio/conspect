@@ -48,6 +48,8 @@ internal enum class RenewOutcome { OK, BACKEND_UNREACHABLE, REFRESH_REFUSED }
 internal sealed class SupEvent {
     data class LegHeld(val leg: LegId, val failure: LegFailure, val kind: HoldKind, val nowMs: Long) : SupEvent()
     data class LegLive(val leg: LegId, val nowMs: Long) : SupEvent()
+    /** The studio reports receipt of all expected tracks, not just an open transport. */
+    data class PublishAccepted(val nowMs: Long) : SupEvent()
     data class Renewed(val outcome: RenewOutcome, val nowMs: Long, val person: PersonReason? = null) : SupEvent()
     data class SignedIn(val nowMs: Long) : SupEvent()
     /** The OAuth refresh token was refused (invalid_grant) by the account's own refresh, independent of the engine:
@@ -138,8 +140,9 @@ internal class LiveSupervisor(
                 nextRenewAllowedAt = 0L
                 renewAt = null
             }
-            if (e.leg == LegId.PUBLISH) { nothingWorks = false; publishLive(e.nowMs) } else emptyList()
+            emptyList()
         }
+        is SupEvent.PublishAccepted -> { nothingWorks = false; publishLive(e.nowMs) }
         is SupEvent.Renewed -> renewed(e)
         is SupEvent.SignedIn -> { signInNeeded = false; if (sessionHeld().isNotEmpty() && !renewing) renew() else emptyList() }
         is SupEvent.RefreshRefused -> { signInNeeded = true; emptyList() }
