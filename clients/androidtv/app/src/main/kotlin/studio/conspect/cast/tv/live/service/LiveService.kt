@@ -159,6 +159,7 @@ class LiveService : Service() {
     inner class Local : Binder() { val service: LiveService get() = this@LiveService }
 
     private val main = Handler(Looper.getMainLooper())
+    private val expireStopPrompt = Runnable { apply(controller.on(LiveEvent.StopCancel)) }
     private val controller = LiveController()
     private var latestStartId: Int? = null
     private val pendingSaves = IsoSaveLeases({ main.removeCallbacks(it) }, { controller.mode is LiveMode.Running }) {
@@ -298,9 +299,17 @@ class LiveService : Service() {
                 apply(controller.on(LiveEvent.OpenInterruptedPreview))
             }
             ACTION_TOGGLE_MUTE -> apply(controller.on(LiveEvent.ToggleMute))
-            ACTION_STOP_ASK -> { apply(controller.on(LiveEvent.StopAsk)); main.postDelayed({ apply(controller.on(LiveEvent.StopCancel)) }, 5_000) }
-            ACTION_STOP_CANCEL -> apply(controller.on(LiveEvent.StopCancel))
+            ACTION_STOP_ASK -> {
+                main.removeCallbacks(expireStopPrompt)
+                apply(controller.on(LiveEvent.StopAsk))
+                main.postDelayed(expireStopPrompt, 5_000)
+            }
+            ACTION_STOP_CANCEL -> {
+                main.removeCallbacks(expireStopPrompt)
+                apply(controller.on(LiveEvent.StopCancel))
+            }
             ACTION_STOP_CONFIRMED -> {
+                main.removeCallbacks(expireStopPrompt)
                 // A confirmed stop that reaches a fresh process (the live one died; only the persisted intent is left)
                 // ends that broadcast, as the person asked, instead of doing nothing and leaving the intent behind
                 // for a later start to misread (run 51890651300).
@@ -338,6 +347,7 @@ class LiveService : Service() {
     }
 
     override fun onDestroy() {
+        main.removeCallbacks(expireStopPrompt)
         pendingSaves.destroy()
         if (activeRig === rig) { activeRig = null; activeBroadcast = false }
         else if (rig == null && activeRig == null) activeBroadcast = false
@@ -355,7 +365,10 @@ class LiveService : Service() {
     }
 
     /** In-app hold-to-stop (live only) and Stop all. */
-    internal fun stopLive() = apply(controller.on(LiveEvent.StopLiveConfirmed))
+    internal fun stopLive() {
+        main.removeCallbacks(expireStopPrompt)
+        apply(controller.on(LiveEvent.StopLiveConfirmed))
+    }
     internal fun stopIso() = apply(controller.on(LiveEvent.StopIso))
     internal fun stopAll() = apply(controller.on(LiveEvent.StopAll))
     internal fun toggleMute() = apply(controller.on(LiveEvent.ToggleMute))
