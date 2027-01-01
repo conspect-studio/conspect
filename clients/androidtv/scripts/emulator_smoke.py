@@ -319,6 +319,9 @@ def check_device(adb: Adb) -> None:
         raise Fail("identity", f"device ABI {abi!r} is not one of {EXPECTED_ABIS}")
     leanback_result = adb.run("shell", "pm", "has-feature", "android.software.leanback")
     leanback = leanback_result.stdout.strip()
+    # Package Manager emits false and exits 1 when the feature is absent.
+    if leanback == "false" and leanback_result.returncode in (0, 1):
+        raise Fail("feature", f"{adb.serial} does not report android.software.leanback")
     if leanback_result.returncode != 0:
         raise Fail("feature", f"cannot query Leanback feature on {adb.serial}: {leanback_result.stderr.strip() or 'adb failed'}")
     if leanback != "true":

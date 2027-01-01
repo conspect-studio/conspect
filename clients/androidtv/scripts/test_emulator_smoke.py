@@ -492,11 +492,21 @@ class IdentityAndDeviceTests(unittest.TestCase):
 
     def test_missing_leanback_feature_is_refused(self):
         replies = good_device_replies()
-        replies["has-feature android.software.leanback"] = (0, "false\n")
+        replies["has-feature android.software.leanback"] = (1, "false\n")
         _fake, adb = self._adb(replies)
         with self.assertRaises(es.Fail) as ctx:
             es.check_device(adb)
         self.assertEqual(ctx.exception.code, "feature")
+        self.assertIn("does not report android.software.leanback", str(ctx.exception))
+
+    def test_failed_leanback_query_is_distinct_from_missing_feature(self):
+        replies = good_device_replies()
+        replies["has-feature android.software.leanback"] = (1, "")
+        _fake, adb = self._adb(replies)
+        with self.assertRaises(es.Fail) as ctx:
+            es.check_device(adb)
+        self.assertEqual(ctx.exception.code, "feature")
+        self.assertIn("cannot query Leanback feature", str(ctx.exception))
 
     def test_boot_not_completed_is_refused(self):
         replies = good_device_replies()
