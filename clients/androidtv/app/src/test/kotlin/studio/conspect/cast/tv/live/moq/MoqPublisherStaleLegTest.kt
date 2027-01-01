@@ -11,6 +11,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import studio.conspect.cast.tv.live.media.EncodedUnit
 import studio.conspect.cast.tv.live.session.EngineHttp
 import studio.conspect.cast.tv.live.session.EnginePublishLeases
 import studio.conspect.cast.tv.live.session.EngineResponse
@@ -20,6 +21,7 @@ import studio.conspect.cast.tv.live.session.PersonReason
 import uniffi.moq.MoqBroadcastProducer
 import uniffi.moq.MoqClient
 import uniffi.moq.MoqConnectionStats
+import uniffi.moq.MoqFrame
 import uniffi.moq.MoqMediaProducer
 import uniffi.moq.MoqOriginProducer
 import uniffi.moq.MoqRoute
@@ -41,20 +43,32 @@ import java.util.concurrent.TimeUnit
 class MoqPublisherStaleLegTest {
     private class Session : MoqSession(NoHandle) {
         val end = CompletableDeferred<Unit>()
+        val broadcast = Broadcast()
+        @Volatile var noReplies = false
+        private var sent = 0uL
         override suspend fun closed() { end.await() }
-        override fun publish(): MoqOriginProducer = Origin()
+        override fun publish(): MoqOriginProducer = Origin(broadcast)
         override fun shutdown() = Unit
-        override fun stats(): MoqConnectionStats = throw IllegalStateException("none")
+        override fun stats(): MoqConnectionStats {
+            check(noReplies)
+            return MoqConnectionStats(null, null, null, null, null, null, ++sent, 0uL, null)
+        }
     }
     private class Client : MoqClient(NoHandle) { override fun cancel() = Unit }
-    private class Origin : MoqOriginProducer(NoHandle) {
-        override fun createBroadcast(path: String): MoqBroadcastProducer = Broadcast()
+    private class Origin(private val broadcast: Broadcast) : MoqOriginProducer(NoHandle) {
+        override fun createBroadcast(path: String): MoqBroadcastProducer = broadcast
+    }
+    private class Video : MoqMediaProducer(NoHandle) {
+        @Volatile var write: () -> Unit = {}
+        override fun writeFrame(frame: MoqFrame) = write()
     }
     private class Broadcast : MoqBroadcastProducer(NoHandle) {
-        override fun publishVideo(init: MoqVideoInit): MoqMediaProducer = MoqMediaProducer(NoHandle)
+        val video = Video()
+        @Volatile var onFinish: () -> Unit = {}
+        override fun publishVideo(init: MoqVideoInit): MoqMediaProducer = video
         override fun setVideoProperties(properties: MoqVideoProperties) = Unit
         override fun announce(route: MoqRoute) = Unit
-        override fun finish() = Unit
+        override fun finish() = onFinish()
     }
 
     /** One status read: it stays blocked until [answer] completes. */
@@ -141,6 +155,44 @@ class MoqPublisherStaleLegTest {
         assertTrue("${latest?.leg}", latest?.leg is LegState.Live)
         assertEquals(2, sessions.size)
         assertEquals("only leg 1 was lost", 1L, publisher.redials)
+    }
+
+    @Test fun aWriteThatFailsAfterReplacementCannotLoseTheNewLeg() {
+        firstLeg()
+        sessions[0].broadcast.video.write = {
+            replaceLeg() // The old producer was in writeFrame when its leg went away.
+            error("old track closed")
+        }
+        publisher.video(EncodedUnit(byteArrayOf(1), 1L, true))
+        assertEquals(1L, publisher.droppedWrite)
+        secondLegIsUntouched()
+    }
+
+    @Test fun theLiveLegsWriteFailureStillRedials() {
+        firstLeg()
+        sessions[0].broadcast.video.write = { error("track closed") }
+        publisher.video(EncodedUnit(byteArrayOf(1), 1L, true))
+        live(dials = 2)
+        assertEquals(1L, publisher.redials)
+    }
+
+    @Test fun aSwitchPublishesTheNewKeyframeGateAndProducerBeforeTheOldBroadcastFinishes() {
+        firstLeg()
+        val first = sessions[0]
+        val writes = CopyOnWriteArrayList<String>()
+        first.broadcast.video.write = { writes += "old" }
+        publisher.video(EncodedUnit(byteArrayOf(1), 1L, true))
+        first.broadcast.onFinish = {
+            sessions[1].broadcast.video.write = { writes += "new" }
+            publisher.video(EncodedUnit(byteArrayOf(2), 2L, false))
+            publisher.video(EncodedUnit(byteArrayOf(3), 3L, true))
+        }
+        first.noReplies = true
+        await("a stall switch") { engine.of("lease-2").isNotEmpty() }
+        assertEquals(1L, publisher.stallSwitches)
+        assertEquals(listOf("old", "new"), writes.toList())
+        assertEquals(1L, publisher.droppedBeforeKey)
+        assertEquals(0L, publisher.redials)
     }
 
     @Test fun aCloseReasonThatArrivesAfterTheLegWasReplacedIsDropped() {

@@ -11,7 +11,10 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.ImageReader
 import android.media.MediaRecorder
@@ -51,15 +54,15 @@ internal object LivePreview {
 /**
  * Where the return is heard (#1070 (a)): headphones when any are connected (wired, USB, Bluetooth), else the
  * loudspeaker, never the earpiece (a phone on a stand). Echo cancellation is on for the mic whenever the return is
- * on the speaker. Pure choice; [ReturnRoute.apply] does the routing.
+ * on the speaker. [ReturnRoute.watch] follows the devices for one return leg.
  */
 internal enum class ReturnOutput { HEADPHONES, SPEAKER }
 
 internal object ReturnRoute {
     private val HEADPHONE_TYPES = setOf(
-        android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES, android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET,
-        android.media.AudioDeviceInfo.TYPE_USB_HEADSET, android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-        android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, 26 /* TYPE_BLE_HEADSET, API 31 */)
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET,
+        AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, 26 /* TYPE_BLE_HEADSET, API 31 */)
 
     fun choose(outputTypes: Collection<Int>, preferSpeaker: Boolean = false): ReturnOutput =
         if (!preferSpeaker && outputTypes.any { it in HEADPHONE_TYPES }) ReturnOutput.HEADPHONES else ReturnOutput.SPEAKER
@@ -67,40 +70,88 @@ internal object ReturnRoute {
     /** Echo cancellation is needed when the return comes out of the loudspeaker next to the mic. */
     fun needsEchoCancel(o: ReturnOutput) = o == ReturnOutput.SPEAKER
 
-    /**
-     * Route voice-communication playback (the return's usage) to the choice. The audio MODE is never set: the call
-     * detector reads it, and our own playback must never look like a call.
-     */
-    fun apply(context: Context, preferSpeaker: Boolean = false): ReturnOutput {
-        val am = context.getSystemService(android.media.AudioManager::class.java) ?: return ReturnOutput.SPEAKER
-        val outs = am.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)
-        val choice = choose(outs.map { it.type }, preferSpeaker)
-        runCatching {
+    /** A media output (e.g. A2DP) need not be a communication device. Only report accepted requests. */
+    fun <T> select(devices: List<T>, type: (T) -> Int, request: (T) -> Boolean): ReturnOutput? {
+        if (devices.any { type(it) in HEADPHONE_TYPES && request(it) }) return ReturnOutput.HEADPHONES
+        if (devices.any { type(it) == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER && request(it) }) return ReturnOutput.SPEAKER
+        return null
+    }
+
+    /** Never set the audio mode: the call detector must not mistake our playback for a call. */
+    @Suppress("DEPRECATION")
+    fun watch(am: AudioManager, publish: (ReturnOutput?) -> Unit): ReturnRouteWatch {
+        var selected = false
+        var previousSpeaker: Boolean? = null
+        fun release() {
             if (android.os.Build.VERSION.SDK_INT >= 31) {
-                val want = if (choice == ReturnOutput.SPEAKER) android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER else null
-                val dev = am.availableCommunicationDevices.firstOrNull { d ->
-                    if (want != null) d.type == want else d.type in HEADPHONE_TYPES }
-                if (dev != null) am.setCommunicationDevice(dev) else am.clearCommunicationDevice()
+                if (selected) am.clearCommunicationDevice()
+                selected = false
             } else {
-                @Suppress("DEPRECATION")
-                am.isSpeakerphoneOn = choice == ReturnOutput.SPEAKER
+                previousSpeaker?.let { am.isSpeakerphoneOn = it }
+                previousSpeaker = null
             }
         }
-        echoCancel = needsEchoCancel(choice)
-        return choice
+        return ReturnRouteWatch(subscribe = { refresh ->
+            val callback = object : AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(addedDevices: Array<AudioDeviceInfo>) = refresh()
+                override fun onAudioDevicesRemoved(removedDevices: Array<AudioDeviceInfo>) = refresh()
+            }
+            am.registerAudioDeviceCallback(callback, Handler(android.os.Looper.getMainLooper()))
+            val unregister: () -> Unit = { am.unregisterAudioDeviceCallback(callback) }
+            unregister
+        }, route = {
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                // A headset may disappear between enumeration and the request. Still try the speaker.
+                val output = select(am.availableCommunicationDevices, { it.type }) { device ->
+                    try { am.setCommunicationDevice(device) } catch (_: IllegalArgumentException) { false }
+                }
+                if (output != null) selected = true else release()
+                output
+            } else {
+                val choice = choose(am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type })
+                val speaker = choice == ReturnOutput.SPEAKER
+                val current = am.isSpeakerphoneOn
+                if (current != speaker) {
+                    if (previousSpeaker == null) previousSpeaker = current
+                    am.isSpeakerphoneOn = speaker
+                }
+                choice
+            }
+        }, publish = publish, release = ::release)
+    }
+}
+
+/** One per start. Serialize main-thread device callbacks with rig teardown, including callbacks already queued. */
+internal class ReturnRouteWatch(private val subscribe: (() -> Unit) -> (() -> Unit),
+    private val route: () -> ReturnOutput?, private val publish: (ReturnOutput?) -> Unit,
+    private val release: () -> Unit = {}) {
+    private var active = false
+    private var unsubscribe: (() -> Unit)? = null
+    private var output: ReturnOutput? = null
+
+    @Synchronized fun start() {
+        if (active) return
+        active = true
+        // Even if registration fails, still try the initial route.
+        unsubscribe = runCatching { subscribe(::refresh) }.getOrNull()
+        refresh()
     }
 
-    fun clear(context: Context) {
-        val am = context.getSystemService(android.media.AudioManager::class.java) ?: return
-        runCatching {
-            if (android.os.Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice()
-            else @Suppress("DEPRECATION") { am.isSpeakerphoneOn = false }
-        }
-        echoCancel = false
+    @Synchronized private fun refresh() {
+        if (!active) return
+        val next = runCatching { route() }.getOrNull()
+        if (output != next) { output = next; publish(next) }
     }
 
-    /** Read by the mic at start: attach the platform echo canceller. */
-    @Volatile var echoCancel = false
+    @Synchronized fun stop() {
+        if (!active) return
+        active = false
+        runCatching { unsubscribe?.invoke() }
+        unsubscribe = null
+        runCatching { release() }
+        output = null
+        publish(null)
+    }
 }
 
 /** The live screen's return picture-in-picture surface (one process), like [LivePreview]. */
@@ -128,6 +179,7 @@ internal class ReturnStateGate {
 internal class MoqReturnLeg(private val context: Context, private val leases: studio.conspect.cast.tv.live.session.LeaseSource,
     private val tls: studio.conspect.cast.tv.live.moq.MoqTls, private val changed: () -> Unit) : ReturnLeg {
     private var player: studio.conspect.cast.tv.live.moq.MoqReturnPlayer? = null
+    private var route: ReturnRouteWatch? = null
     @Volatile private var live = false
     override val playing: Boolean get() = live
     @Volatile private var generation = 0L
@@ -139,8 +191,6 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
 
     override fun start() {
         if (player != null) return
-        output = ReturnRoute.apply(context)
-        android.util.Log.i("LiveReturn", "return start output=$output")
         val mine = ++generation
         stateGate.begin(mine)
         val next = studio.conspect.cast.tv.live.moq.MoqReturnPlayer(leases, null, tls, { st ->
@@ -154,17 +204,32 @@ internal class MoqReturnLeg(private val context: Context, private val leases: st
             }
         }, stage = { android.util.Log.i("LiveReturn", "return stage $it") }, surfaceSlot = ReturnPreview.slot)
         player = next
-        next.start()
-        val state = next.currentState
-        live = state is studio.conspect.cast.tv.live.session.LegState.Live
-        if (stateGate.accept(mine, state)) changed()
+        try {
+            route = context.getSystemService(AudioManager::class.java)?.let { am ->
+                ReturnRoute.watch(am) { value ->
+                    output = value
+                    if (generation == mine) changed()
+                }
+            }
+            route?.start()
+            android.util.Log.i("LiveReturn", "return start output=$output")
+            next.start()
+            val state = next.currentState
+            live = state is studio.conspect.cast.tv.live.session.LegState.Live
+            if (stateGate.accept(mine, state)) changed()
+        } catch (e: Exception) {
+            stop()
+            throw e
+        }
     }
     override fun resume() { player?.resume() }
     override fun stop() {
         generation++
-        player?.stop(); player = null
-        ReturnRoute.clear(context)
-        if (live) { live = false }
+        try { player?.stop() } finally {
+            player = null
+            route?.stop(); route = null
+            live = false
+        }
     }
     /** Where the return is heard now (the screen names it). */
     @Volatile var output: ReturnOutput? = null

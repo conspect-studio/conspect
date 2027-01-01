@@ -47,7 +47,9 @@ class ResumeAccountTest {
             assertFalse(shouldNotifyLiveResume(true, LiveConnection.runningOwner, "b"))
             assertFalse(shouldNotifyLiveResume(true, LiveConnection.runningOwner, null))
             assertTrue(shouldNotifyLiveResume(true, LiveConnection.runningOwner, "a"))
-            assertFalse(shouldNotifyLiveResume(false, LiveConnection.runningOwner, "a"))
+            assertTrue(shouldNotifyLiveResume(false, LiveConnection.runningOwner, "a"))
+            assertFalse(shouldNotifyLiveResume(false, LiveConnection.runningOwner, "b"))
+            assertFalse(shouldNotifyLiveResume(false, LiveConnection.runningOwner, null))
             LiveService.activeRig = null
             assertNull(LiveConnection.runningOwner)
         } finally {

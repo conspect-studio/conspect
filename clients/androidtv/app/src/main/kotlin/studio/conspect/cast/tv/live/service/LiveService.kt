@@ -182,11 +182,11 @@ class LiveService : Service() {
 
     /** The media side (camera/mic/encoders/publisher/return/ISO), built by [rigFactory] at start. */
     internal var rig: MediaRig? = null
-    private val governor = DeviceGovernor()
-    private val encoderLoad = EncoderLoad()
+    private var governor = DeviceGovernor()
+    private var encoderLoad = EncoderLoad()
     private var lastStep = DeviceStep.FULL
-    private val offScreen = OffScreenTracker()
-    private val battery = BatteryWarning()
+    private var offScreen = OffScreenTracker()
+    private var battery = BatteryWarning()
     /** The level last stored with the intent; it is saved again on a change at or under 15 % (inferred deaths). */
     private var storedBattery = -1 to false
     @Volatile private var lastFacts: DeviceFacts? = null
@@ -594,18 +594,19 @@ class LiveService : Service() {
                 else nm.cancel(LiveNotifications.ID_SIGNIN)
             }
             LiveEffect.StopService -> {
-                main.removeCallbacks(beat); main.removeCallbacks(monitorTick); watchShutdown(false)
+                main.removeCallbacks(beat); main.removeCallbacks(monitorTick); main.removeCallbacks(leftAlert)
+                watchShutdown(false)
                 val stoppedRig = rig
                 rig = null
                 if (activeRig === stoppedRig) activeRig = null
                 stoppedRig?.release()
+                resetBroadcastMonitor()
                 if (pendingSaves.active) runCatching {
                     getSystemService(NotificationManager::class.java)?.notify(
                         LiveNotifications.ID_LIVE, LiveNotifications.savingIso(this))
                 }
                 terminalIsoFailure?.also { failure ->
                     terminalIsoFailure = null
-                    lastEvent = null
                     getSystemService(NotificationManager::class.java)?.notify(
                         LiveNotifications.ID_EVENT, LiveNotifications.isoFailed(this, failure))
                 }
@@ -616,6 +617,25 @@ class LiveService : Service() {
     }
 
     private fun publish() = listeners.toList().forEach { it(controller) }
+
+    private fun resetBroadcastMonitor() {
+        // A binding or an ISO save can keep this service alive. A new rig starts at FULL, and must
+        // see the first heat/battery step even if it matches the stopped rig's last step.
+        governor = DeviceGovernor()
+        encoderLoad = EncoderLoad()
+        lastStep = DeviceStep.FULL
+        lastFacts = null
+        storedBattery = -1 to false
+        battery = BatteryWarning()
+        offScreen = OffScreenTracker().apply { visibility(visibleScreens > 0, live = false) }
+        if (lastEvent != null) getSystemService(NotificationManager::class.java)?.cancel(LiveNotifications.ID_EVENT)
+        lastEvent = null
+        lastRefused = null
+        lastPerson = null
+        lastOtherDevice = false
+        lastOngoing = null
+        lastDeviceLine = null
+    }
 
     /** The rig changed (sending, supervisor notices): the session notice goes through the controller, never a stop. */
     private fun rigChanged() {

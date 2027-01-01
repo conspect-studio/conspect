@@ -3,6 +3,7 @@ package studio.conspect.cast.tv.live.moq
 import android.os.SystemClock
 import dev.moq.Moq
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -116,17 +117,13 @@ internal class MoqPublisher(
         kotlinx.coroutines.CoroutineExceptionHandler { _, t -> studio.conspect.cast.tv.live.media.Faults.report("publish", t) })
     private val machine = LegMachine(TransportPolicy(listOf(Transport.MOQ)))
     private val lock = Any()
-    private var leg: Leg? = null
-    @Volatile private var videoOut: MoqMediaProducer? = null
-    @Volatile private var audioOut: MoqMediaProducer? = null
+    // A single snapshot gives the encoder both the producer and the leg that owns any write failure.
+    @Volatile private var leg: Leg? = null
     /** The engine's view of [leg], never of an earlier one: written under [lock], by the leg it is about. */
     @Volatile private var status: IngestStatus? = null
     @Volatile private var lastQuality: QualityDecision? = quality?.initial()
-    private var audioSinceCut = 0
     /** A dial already waited for the AAC config in vain: later dials do not hold the picture for it again. */
     @Volatile private var audioConfigMissed = false
-    /** A new leg sends nothing on video before an IDR (with SPS/PPS), so the engine never waits for the next one. */
-    @Volatile private var awaitingKey = true
     /** Video units held back on a new leg until its first keyframe. */
     @Volatile var droppedBeforeKey = 0L
         private set
@@ -177,9 +174,21 @@ internal class MoqPublisher(
         private set
     val droppedUnits: Long get() = droppedOffline + droppedWrite
 
-    private inner class Leg(val lease: Lease, val moq: Moq, val broadcast: MoqBroadcastProducer) {
-        val jobs = ArrayList<Job>()
-        var video = false; var audio = false; var asc: ByteArray? = null
+    private inner class Leg(
+        val lease: Lease, val moq: Moq, val broadcast: MoqBroadcastProducer,
+        val videoOut: MoqMediaProducer?, val audioOut: MoqMediaProducer?, val audio: Boolean, val asc: ByteArray?,
+    ) {
+        // A write can fail as soon as this leg is visible. close() must see every job even before start().
+        val jobs = listOfNotNull(
+            scope.launch(start = CoroutineStart.LAZY) { watchClosed(this@Leg) },
+            scope.launch(start = CoroutineStart.LAZY) { watchAcks(this@Leg) },
+            scope.launch(start = CoroutineStart.LAZY) { pollStatus(this@Leg) },
+            if (quality != null) scope.launch(start = CoroutineStart.LAZY) { adapt(this@Leg) } else null,
+        )
+        val video = videoOut != null
+        // An old write cannot open the new leg's IDR gate or advance its audio group.
+        @Volatile var awaitingKey = true
+        var audioSinceCut = 0
         fun close() {
             jobs.forEach { it.cancel() }
             runCatching { broadcast.finish() }
@@ -246,10 +255,11 @@ internal class MoqPublisher(
 
     /** Encoder thread. Never blocks: no producer = dropped. */
     fun video(u: EncodedUnit) {
-        val p = videoOut ?: run { droppedOffline++; return }
-        if (awaitingKey) {
+        val l = leg
+        val p = l?.videoOut ?: run { droppedOffline++; return }
+        if (l.awaitingKey) {
             if (!u.key) { droppedBeforeKey++; return }
-            awaitingKey = false
+            l.awaitingKey = false
             legsStartingOnKey++
             mark("first-key")
         }
@@ -259,23 +269,23 @@ internal class MoqPublisher(
             p.writeFrame(MoqFrame(payload, u.ptsUs.toULong()))
             if (peerSilent) pendingV++ else sentVideo++
             reached("first-video")
-        } catch (e: Throwable) { droppedWrite++; fail(e) }
+        } catch (e: Throwable) { droppedWrite++; fail(l, e) }
     }
 
     fun audio(u: EncodedUnit) {
-        val p = audioOut ?: run { droppedOffline++; return }
+        val l = leg
+        val p = l?.audioOut ?: run { droppedOffline++; return }
         try {
             p.writeFrame(MoqFrame(u.payload, u.ptsUs.toULong()))
             if (peerSilent) pendingA++ else sentAudio++
             reached("first-audio")
             // One group per ~100 ms (moq-interop.md publish rule 6): bounded latency, low per-group overhead.
-            if (++audioSinceCut >= AUDIO_FRAMES_PER_GROUP) { audioSinceCut = 0; p.cut() }
-        } catch (e: Throwable) { droppedWrite++; fail(e) }
+            if (++l.audioSinceCut >= AUDIO_FRAMES_PER_GROUP) { l.audioSinceCut = 0; p.cut() }
+        } catch (e: Throwable) { droppedWrite++; fail(l, e) }
     }
 
-    private fun fail(e: Throwable) {
-        if (synchronized(lock) { leg == null }) return
-        scope.launch { lost(classifyMoq(e)) }
+    private fun fail(from: Leg, e: Throwable) {
+        scope.launch { lost(classifyMoq(e), from = from) }
     }
 
     @Volatile private var rttMs: Long? = null
@@ -311,7 +321,6 @@ internal class MoqPublisher(
                 if (terminal || e is LegEvent.Lost) {
                     ended = leg
                     leg = null; status = null
-                    videoOut = null; audioOut = null
                 }
             }
         }
@@ -359,11 +368,13 @@ internal class MoqPublisher(
         val moq = try { connect(lease.url, tls) } catch (e: Throwable) {
             runCatching { leases.release(lease) }; return lost(classifyMoq(e))
         }
-        install(lease, moq, video, audio, asc, switching = false)
+        install(lease, moq, video, audio, asc, replacing = null)
     }
 
     /** Broadcast, tracks and announce on a dialled connection, then make it the live leg. */
-    private fun install(lease: Lease, moq: Moq, video: Boolean, audio: Boolean, asc: ByteArray?, switching: Boolean) {
+    private fun install(lease: Lease, moq: Moq, video: Boolean, audio: Boolean, asc: ByteArray?, replacing: Leg?) {
+        val switching = replacing != null
+        var owner = replacing
         try {
             reached("dialled"); mark(if (switching) "switch-announce" else "dialled")
             val broadcast = moq.createBroadcast(lease.broadcast)
@@ -378,37 +389,30 @@ internal class MoqPublisher(
             if (video) runCatching { broadcast.setVideoProperties(MoqVideoProperties(rotation = videoRotation.toDouble())) }
             broadcast.announce(MoqRoute())
             reached("announced"); mark("announced")
-            val l = Leg(lease, moq, broadcast)
-            l.video = video; l.audio = audio; l.asc = asc
-            var old: Leg? = null
+            val l = Leg(lease, moq, broadcast, v, a, audio, asc)
             val accepted = synchronized(lock) {
-                if (switching) {
+                if (replacing != null) {
                     // Only over the stalled live leg it replaces (whose ingest session the claim just superseded).
-                    if (machine.state !is LegState.Live || leg == null) false else { old = leg; leg = l; status = null; true }
+                    if (machine.state !is LegState.Live || leg !== replacing) false else { status = null; leg = l; true }
                 } else if (machine.state !is LegState.Connecting || leg != null) false else { leg = l; true }
             }
             if (!accepted) { l.close(); return }
-            if (switching) {
+            owner = l
+            if (replacing != null) {
                 // The old leg's units written during the stall were never acknowledged.
                 settlePending(confirmed = false)
                 peerStalled = false
                 stallSwitches++
-                old?.close()
+                replacing.close()
                 mark("switched")
             }
-            audioSinceCut = 0
-            awaitingKey = true
-            videoOut = v; audioOut = a
             requestKeyframe() // every new session starts at an IDR with SPS/PPS
-            if (!switching) post(LegEvent.Flowing(nowMs())) // transport up; "Sending" still waits for the engine's own status
+            if (!switching) post(LegEvent.Flowing(nowMs()), from = l) // transport up; "Sending" still waits for the engine's own status
             else view()
-            l.jobs += scope.launch { watchClosed(l) }
-            l.jobs += scope.launch { watchAcks(l) }
-            l.jobs += scope.launch { pollStatus(l) }
-            if (quality != null) l.jobs += scope.launch { adapt(l) }
+            l.jobs.forEach { it.start() }
         } catch (e: Throwable) {
             runCatching { moq.close() }; runCatching { leases.release(lease) }
-            lost(classifyMoq(e))
+            lost(classifyMoq(e), from = owner)
         }
     }
 
@@ -511,12 +515,12 @@ internal class MoqPublisher(
         hedge?.cancel(); hedge = null
         // Leg loss is the ordinary path from here: the machine redials (and uses no warm lease) if this fails.
         val lease = ready?.takeIf { leaseFresh(it) } ?: run { ready?.let { runCatching { leases.release(it) } }; null }
-        if (lease == null) { lost(LegFailure.Network("no acknowledgements")); return }
+        if (lease == null) { lost(LegFailure.Network("no acknowledgements"), from = l); return }
         val moq = try { connect(lease.url, tls) } catch (e: Throwable) {
-            runCatching { leases.release(lease) }; lost(LegFailure.Network("no acknowledgements")); return
+            runCatching { leases.release(lease) }; lost(LegFailure.Network("no acknowledgements"), from = l); return
         }
         if (synchronized(lock) { leg !== l }) { runCatching { moq.close() }; runCatching { leases.release(lease) }; return }
-        install(lease, moq, l.video, l.audio, l.asc ?: if (l.audio) audioConfig() else null, switching = true)
+        install(lease, moq, l.video, l.audio, l.asc ?: if (l.audio) audioConfig() else null, replacing = l)
     }
 
     private fun leaseFresh(l: Lease) = nowMs() < l.requestStartedMs + l.expiresInMs - 2_000
