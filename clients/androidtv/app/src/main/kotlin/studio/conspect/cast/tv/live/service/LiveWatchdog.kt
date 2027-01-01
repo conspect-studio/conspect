@@ -1,6 +1,7 @@
 package studio.conspect.cast.tv.live.service
 
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.os.Binder
 import android.os.Handler
@@ -29,7 +30,9 @@ class LiveWatchdog : Service() {
      * [CORRECT_MS]: if the record then says the user stopped it, withdraw the alert and record "Stopped by you".
      */
     override fun onUnbind(intent: Intent?): Boolean {
-        val since = LiveIntentStore(LiveService.intentFile(this)).load()?.startedAtMs ?: run { stopSelf(); return false }
+        val binding = bindingFrom(intent) ?: return false
+        val current = runCatching { LiveIntentStore(LiveService.intentFile(this)).load() }.getOrNull()
+        if (current == null || !binding.matches(current)) return false
         val t = HandlerThread("live-watchdog").apply { start() }
         val h = Handler(t.looper)
         val t0 = SystemClock.elapsedRealtime()
@@ -37,15 +40,15 @@ class LiveWatchdog : Service() {
         lateinit var poll: Runnable
         var announced = false
         poll = Runnable {
-            val exit = runCatching { LiveService.recordedExit(this, since) }.getOrNull()
+            val exit = runCatching { LiveService.recordedExit(this, binding.startedAtMs) }.getOrNull()
             val step = WatchdogStep.next(announced, exit, SystemClock.elapsedRealtime() - t0)
             when (step) {
                 WatchdogStep.WAIT -> {}
                 WatchdogStep.ANNOUNCE, WatchdogStep.ANNOUNCE_AND_END -> {
-                    runCatching { LiveService.checkInterrupted(this, by = "watchdog", exitKnown = exit ?: ExitKind.OTHER) }
-                    announced = true
+                    announced = runCatching { LiveService.restoreWatchdog(this, binding, exit ?: ExitKind.OTHER) }.getOrDefault(false)
+                    if (!announced) { t.quitSafely(); return@Runnable }
                 }
-                WatchdogStep.CORRECT -> runCatching { LiveService.correctToStoppedByYou(this) }
+                WatchdogStep.CORRECT -> runCatching { LiveService.correctToStoppedByYou(this, binding) }
                 WatchdogStep.END -> {}
             }
             if (step.ends) { t.quitSafely(); stopSelf() } else h.postDelayed(poll, POLL_MS)
@@ -54,7 +57,21 @@ class LiveWatchdog : Service() {
         return false
     }
 
-    private companion object { const val POLL_MS = 250L }
+    companion object {
+        private const val POLL_MS = 250L
+        private const val ACTION_PREFIX = "studio.conspect.cast.tv.live.WATCHDOG:"
+
+        // Android matches bindings by filter, not extras. Keep both fields in the filter for onUnbind.
+        internal fun bindIntent(context: Context, binding: WatchdogBinding): Intent =
+            Intent(context, LiveWatchdog::class.java).setAction("$ACTION_PREFIX${binding.id}:${binding.startedAtMs}")
+
+        internal fun bindingFrom(intent: Intent?): WatchdogBinding? {
+            val action = intent?.action?.takeIf { it.startsWith(ACTION_PREFIX) } ?: return null
+            val parts = action.removePrefix(ACTION_PREFIX).split(':', limit = 2)
+            val start = parts.getOrNull(1)?.toLongOrNull() ?: return null
+            return parts[0].takeIf { it.isNotBlank() }?.let { WatchdogBinding(it, start) }
+        }
+    }
 }
 
 /** The watchdog's decision per poll (pure; see [LiveWatchdog.onUnbind]). */

@@ -84,24 +84,40 @@ class LiveService : Service() {
             }
 
         /** Called from the app's start: a persisted intent means the last process died while live. */
-        internal fun checkInterrupted(context: Context, by: String = "app-start", exitKnown: ExitKind? = null) {
-            val intent = try { LiveIntentStore(intentFile(context)).load() } catch (e: Exception) {
+        internal fun checkInterrupted(context: Context, by: String = "app-start") {
+            val store = LiveIntentStore(intentFile(context))
+            val intent = try { store.load() } catch (e: Exception) {
                 android.util.Log.w("LiveStorage", "interrupted intent read failed: ${e.javaClass.simpleName}")
                 return
             } ?: return
-            val c = LiveController()
-            val exit = exitKnown ?: lastExit(context, intent.startedAtMs)
+            val exit = lastExit(context, intent.startedAtMs)
+            restoreInterrupted(context, store, { it == intent }, exit, by)
+        }
+
+        internal fun restoreWatchdog(context: Context, binding: WatchdogBinding, exit: ExitKind): Boolean =
+            restoreInterrupted(context, LiveIntentStore(intentFile(context)), binding::matches, exit, "watchdog")
+
+        private fun restoreInterrupted(context: Context, store: LiveIntentStore, matches: (LiveIntent) -> Boolean,
+            exit: ExitKind, by: String): Boolean {
             // The phone booted after the broadcast was last alive: with a nearly empty battery stored, it died of it.
             val bootedAtMs = System.currentTimeMillis() - SystemClock.elapsedRealtime()
-            for (fx in c.on(LiveEvent.Restored(intent, exit, rebootedSince = bootedAtMs > intent.aliveAtMs))) when (fx) {
-                LiveEffect.ClearIntent -> persistLive("interrupted intent clear") { LiveIntentStore(intentFile(context)).clear() }
-                is LiveEffect.RecordOutcome -> {
-                    // The last heartbeat is the last known activity, not the time the app next opens.
-                    persistLive("interrupted outcome") { OutcomeStore(outcomeFile(context)).record(
-                        OutcomeRecord.afterDeath(fx.outcome, intent, intent.aliveAtMs)) }
-                    android.util.Log.i(ALERT_TAG, "outcome=${fx.outcome} sent=${intent.sent} by=$by")
+            var matched = false
+            persistLive("interruption recovery") {
+                matched = InterruptionRecovery.restore(store, matches, exit, bootedAtMs) { fx ->
+                    applyRecovery(context, by, fx)
                 }
-                is LiveEffect.PostInterrupted -> {
+            }
+            return matched
+        }
+
+        private fun applyRecovery(context: Context, by: String, fx: RecoveryEffect, correcting: Boolean = false) {
+            when (fx) {
+                is RecoveryEffect.Record -> {
+                    persistLive("interrupted outcome") { OutcomeStore(outcomeFile(context)).record(fx.record) }
+                    if (correcting) android.util.Log.i(ALERT_TAG, "corrected to=${fx.record.outcome} sent=${fx.record.everSent}")
+                    else android.util.Log.i(ALERT_TAG, "outcome=${fx.record.outcome} sent=${fx.record.everSent} by=$by")
+                }
+                is RecoveryEffect.Post -> {
                     LiveNotifications.channels(context)
                     context.getSystemService(NotificationManager::class.java)
                         ?.notify(LiveNotifications.ID_ALERT, LiveNotifications.interrupted(context, by, fx.isoOnly))
@@ -109,7 +125,7 @@ class LiveService : Service() {
                     // restart and the app start apart.
                     android.util.Log.i(ALERT_TAG, "posted by=$by")
                 }
-                else -> {}
+                RecoveryEffect.Cancel -> context.getSystemService(NotificationManager::class.java)?.cancel(LiveNotifications.ID_ALERT)
             }
         }
 
@@ -134,17 +150,12 @@ class LiveService : Service() {
          * The user's stop arrived after the watchdog had already announced "interrupted": withdraw the alert, end the
          * broadcast as "Stopped by you", clear the intent. Only while the intent is still there (no tap yet).
          */
-        internal fun correctToStoppedByYou(context: Context) {
-            val store = LiveIntentStore(intentFile(context))
-            val intent = try { store.load() } catch (e: Exception) {
-                android.util.Log.w("LiveStorage", "late-stop intent read failed: ${e.javaClass.simpleName}")
-                return
-            } ?: return
-            persistLive("late-stop intent clear") { store.clear() }
-            persistLive("late-stop outcome") { OutcomeStore(outcomeFile(context)).record(
-                OutcomeRecord.afterDeath(Outcome.STOPPED_BY_YOU, intent, intent.aliveAtMs)) }
-            context.getSystemService(NotificationManager::class.java)?.cancel(LiveNotifications.ID_ALERT)
-            android.util.Log.i(ALERT_TAG, "corrected to=STOPPED_BY_YOU sent=${intent.sent}")
+        internal fun correctToStoppedByYou(context: Context, binding: WatchdogBinding) {
+            persistLive("late-stop recovery") {
+                InterruptionRecovery.correct(LiveIntentStore(intentFile(context)), binding) { fx ->
+                    applyRecovery(context, "watchdog", fx, correcting = true)
+                }
+            }
         }
 
         /**
@@ -291,7 +302,8 @@ class LiveService : Service() {
                         publish()
                     }
                 } else if (promise(parsed)) {
-                    apply(controller.on(LiveEvent.UserStart(checkNotNull(parsed), SystemClock.elapsedRealtime())))
+                    val fresh = checkNotNull(parsed).copy(watchId = java.util.UUID.randomUUID().toString())
+                    apply(controller.on(LiveEvent.UserStart(fresh, SystemClock.elapsedRealtime())))
                 }
             }
             ACTION_RESUME_TAP -> {
@@ -371,15 +383,16 @@ class LiveService : Service() {
     /** Bound to [LiveWatchdog] while live: if this process dies, the watchdog alerts at once. */
     private val watchdogConn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {}
-        override fun onServiceDisconnected(name: ComponentName?) { watching = false; watch(true) }
+        // The binding remains active; Android reconnects it if the watchdog process dies.
+        override fun onServiceDisconnected(name: ComponentName?) {}
     }
     private var watching = false
 
-    private fun watch(on: Boolean) {
-        if (on && !watching) watching = runCatching {
-            bindService(Intent(this, LiveWatchdog::class.java), watchdogConn, Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT)
+    private fun watch(binding: WatchdogBinding?) {
+        if (binding != null && !watching) watching = runCatching {
+            bindService(LiveWatchdog.bindIntent(this, binding), watchdogConn, Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT)
         }.getOrDefault(false)
-        else if (!on && watching) { watching = false; runCatching { unbindService(watchdogConn) } }
+        else if (binding == null && watching) { watching = false; runCatching { unbindService(watchdogConn) } }
     }
 
     override fun onDestroy() {
@@ -389,7 +402,7 @@ class LiveService : Service() {
         else if (rig == null && activeRig == null) activeBroadcast = false
         runCatching { getSystemService(android.hardware.display.DisplayManager::class.java)?.unregisterDisplayListener(displays) }
         // Destroyed while live only when the system kills us; the persisted intent stays for "tap to resume".
-        watch(false)
+        watch(null)
         watchShutdown(false)
         val destroyedRig = rig
         rig = null
@@ -572,14 +585,20 @@ class LiveService : Service() {
         if (stopPrompt != null && !controller.confirmingStop) clearStopPrompt()
         for (fx in effects) when (fx) {
             is LiveEffect.Persist -> {
-                persistLive("intent") { store.save(stampIntent(fx.intent)) }
-                watch(true)
+                val freshStart = fx.intent.watchId != activeIntent?.watchId
+                persistLive("intent") {
+                    store.save(stampIntent(fx.intent)) {
+                        // The old watchdog can finish after the UI clears the last outcome but before this save.
+                        if (freshStart) OutcomeStore(outcomeFile(this)).clear()
+                    }
+                }
+                WatchdogBinding.from(fx.intent)?.let { watch(it) }
             }
             // Cleared first, then unbound: the watchdog sees no intent and stays silent.
             LiveEffect.ClearIntent -> {
                 activeBroadcast = false
                 persistLive("intent clear") { store.clear() }
-                watch(false)
+                watch(null)
             }
             is LiveEffect.StartMedia -> {
                 clearStopPrompt()

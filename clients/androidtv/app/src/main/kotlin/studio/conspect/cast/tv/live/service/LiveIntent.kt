@@ -2,6 +2,8 @@ package studio.conspect.cast.tv.live.service
 
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
 
 /**
  * Local broadcast metadata, written atomically. After process death, it lets the app report an interruption without
@@ -32,6 +34,8 @@ internal data class LiveIntent(
     val charging: Boolean = false,
     /** The camera chosen on the live screen before going live (null: the back camera). */
     val cameraId: String? = null,
+    /** One live-process start, stable across heartbeat and ISO-only updates. Older files have no watchdog binding. */
+    val watchId: String? = null,
 ) {
     init { require(camera || mic) { "nothing to send" } }
 
@@ -41,7 +45,8 @@ internal data class LiveIntent(
     fun toJson(): String = JSONObject().put("v", 1).put("engine", engineId).put("object", objectId)
         .put("camera", camera).put("mic", mic).put("iso", iso).put("return", returnOn).put("started", startedAtMs)
         .put("alive", aliveAtMs).put("sending", sending).put("sent", sent).put("battery", batteryPercent).put("charging", charging)
-        .also { o -> destination?.let { o.put("destination", it) }; cameraId?.let { o.put("camera_id", it) } }.toString()
+        .also { o -> destination?.let { o.put("destination", it) }; cameraId?.let { o.put("camera_id", it) }
+            watchId?.let { o.put("watch_id", it) } }.toString()
 
     companion object {
         /** A level at which a phone that then rebooted is taken to have died of its battery. */
@@ -53,22 +58,47 @@ internal data class LiveIntent(
             LiveIntent(o.getString("engine"), o.getString("object"), o.getBoolean("camera"), o.getBoolean("mic"),
                 o.getBoolean("iso"), o.getBoolean("return"), o.getLong("started"), o.optLong("alive", o.getLong("started")),
                 o.optBoolean("sending", true), o.optString("destination").takeIf { it.isNotEmpty() }, o.optBoolean("sent", true),
-                o.optInt("battery", -1), o.optBoolean("charging", false), o.optString("camera_id").takeIf { it.isNotEmpty() })
+                o.optInt("battery", -1), o.optBoolean("charging", false), o.optString("camera_id").takeIf { it.isNotEmpty() },
+                o.optString("watch_id").takeIf { it.isNotEmpty() })
         }.getOrNull()
     }
 }
 
 internal class LiveIntentStore(private val file: File) {
-    @Synchronized fun save(i: LiveIntent) {
+    fun save(i: LiveIntent, afterReplace: (() -> Unit)? = null) = locked {
         val tmp = File(file.parentFile, file.name + ".tmp")
         tmp.writeText(i.toJson())
-        if (!tmp.renameTo(file)) throw java.io.IOException("intent not saved")
+        if (!tmp.renameTo(file)) throw IOException("intent not saved")
+        afterReplace?.invoke()
     }
 
-    @Synchronized fun load(): LiveIntent? = if (file.exists()) LiveIntent.parse(file.readText()) else null
+    fun load(): LiveIntent? = locked { read() }
 
     /** Discard the saved intent when it no longer represents an active or unacknowledged broadcast. */
-    @Synchronized fun clear() { file.delete() }
+    fun clear() = locked { delete() }
+
+    /** Compare and apply effects against the current intent before another writer can replace it. */
+    fun withCurrent(matches: (LiveIntent) -> Boolean, apply: (LiveIntent, clear: () -> Unit) -> Unit): Boolean = locked {
+        val current = read()?.takeIf(matches) ?: return@locked false
+        apply(current, ::delete)
+        true
+    }
+
+    private fun read(): LiveIntent? = if (file.exists()) LiveIntent.parse(file.readText()) else null
+
+    private fun delete() {
+        if (file.exists() && !file.delete()) throw IOException("intent not cleared")
+    }
+
+    // Lock a stable inode, not the intent that save renames. The process monitor also covers separate store
+    // instances: FileChannel throws instead of waiting for overlapping locks within the same JVM.
+    private fun <T> locked(block: () -> T): T = synchronized(processLock) {
+        RandomAccessFile(File(file.parentFile, file.name + ".lock"), "rw").use { lock ->
+            lock.channel.lock().use { block() }
+        }
+    }
+
+    private companion object { val processLock = Any() }
 }
 
 /**
