@@ -137,8 +137,9 @@ internal class LiveRig(
         val picturesEncoded: Long? get() = null
         /** Completed, synced media fragments. The file header does not count. */
         val fragments: Int get() = 0
-        /** Sound was lost from the take (a mic block dropped): shown at once, and the take is published incomplete. */
+        /** The active microphone reported a failure. */
         fun micFailed() {}
+        /** The take lost sound and must be published as incomplete. */
         val soundLost: Boolean get() = false
         /** Frames offered by the camera, frames the ISO encoder refused (no free input), samples written (item 8). */
         fun flushPressure() = Unit
