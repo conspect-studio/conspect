@@ -21,7 +21,7 @@ class SilentBothTest {
     private val store by lazy { IsoClipStore(folder.root, usableBytes = { free }) { _, mic -> !mic } }
     private val controller by lazy {
         IsoController({ store }, { free }, { mic -> camera && !mic }, { 40L },
-            { jobs.add(it) }, { jobs.add(it) }, { timers.add(it) }, audioCovered = { error("unexpected AAC") },
+            { jobs.add(it) }, { error("unexpected export") }, { jobs.add(it) }, { timers.add(it) }, audioCovered = { error("unexpected AAC") },
             micOnlyPermitted = { micAllowed }) {
             _, _, _ -> error("never fall back to ISO alone")
         }

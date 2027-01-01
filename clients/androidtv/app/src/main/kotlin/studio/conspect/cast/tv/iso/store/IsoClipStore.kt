@@ -1,5 +1,6 @@
 package studio.conspect.cast.tv.iso.store
 
+import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
@@ -22,6 +23,19 @@ class IsoClipStore(
         this(noBackupFilesDir, usableBytes = { it.usableSpace }, validator = validator)
 
     data class Reservation(val id: String, val file: File, val microphone: Boolean)
+
+    /** One take opened on the store's worker. It can then be copied on another thread without the store. */
+    class ExportSource internal constructor(val file: File, val bytes: Long) : Closeable {
+        private val input = file.inputStream()
+
+        /** Once only. The destination opens last: the provider may truncate it on open. */
+        fun copyTo(destination: () -> OutputStream): Long = destination().use { out ->
+            input.copyTo(out).also { if (it != bytes) throw IOException("Incomplete ISO copy") }
+        }
+
+        override fun close() = input.close()
+    }
+
     // Commit status with the bytes, never as a second write after publication. Old clips had
     // no completion marker, so an upgrade must not infer a clean stop from their existence.
     enum class Status(internal val filename: String) {
@@ -204,11 +218,20 @@ class IsoClipStore(
      */
     fun needsRepairBytes(id: String): Long? = File(directory(id), INCOMPLETE).takeIf { it.regular() }?.length()
 
-    /** Open the source before the destination: the provider may truncate it on open. */
-    fun exportNeedsRepair(id: String, destination: () -> OutputStream): Long {
-        val file = File(directory(id), INCOMPLETE).takeIf { it.regular() && it.length() > 0 } ?: throw IOException("No raw take")
-        return file.inputStream().use { input -> destination().use { input.copyTo(it) } }
+    /** Recheck the immutable snapshot, then open exactly that published take. */
+    internal fun openPublished(expected: Clip): ExportSource {
+        check(expected.bytes > 0 && list().singleOrNull { it.id == expected.id } == expected)
+        return ExportSource(playbackFile(expected.id), expected.bytes)
     }
+
+    /** The quarantined bytes as recorded. Fails for an absent or empty file. */
+    fun openNeedsRepair(id: String): ExportSource {
+        val file = File(directory(id), INCOMPLETE).takeIf { it.regular() && it.length() > 0 } ?: throw IOException("No raw take")
+        return ExportSource(file, file.length())
+    }
+
+    fun exportNeedsRepair(id: String, destination: () -> OutputStream): Long =
+        openNeedsRepair(id).use { it.copyTo(destination) }
 
     /** Never delete a pending recorder output. */
     fun delete(id: String): Boolean {

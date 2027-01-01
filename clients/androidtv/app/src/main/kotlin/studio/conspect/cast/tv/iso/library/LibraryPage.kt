@@ -54,18 +54,29 @@ private fun inspectPublished(file: File): IsoClipInfo? {
     return IsoClipProbe.inspect(file, false) ?: IsoClipProbe.inspect(file, true)
 }
 
-/** A picker may outlive the Activity. Recheck the immutable snapshot and profile on the disk queue. */
+/** Disk worker. A picker may outlive the Activity, so recheck the immutable snapshot before opening it. */
+internal fun IsoClipStore.openVerified(expected: IsoClipStore.Clip, audio: Boolean): IsoClipStore.ExportSource {
+    check(expected.microphone == null || expected.microphone == audio)
+    return openPublished(expected)
+}
+
+/** Export lane. Recheck the profile before opening the destination. */
+internal fun IsoClipStore.ExportSource.copyVerified(
+    audio: Boolean,
+    inspect: (File, Boolean) -> IsoClipInfo? = IsoClipProbe::inspect,
+    open: () -> OutputStream,
+) {
+    check(inspect(file, audio)?.hasAudio == audio)
+    copyTo(open)
+}
+
+/** Both stages on the calling thread. */
 internal fun IsoClipStore.exportVerified(
     expected: IsoClipStore.Clip,
     audio: Boolean,
     inspect: (File, Boolean) -> IsoClipInfo? = IsoClipProbe::inspect,
     open: () -> OutputStream,
-) {
-    check(expected.bytes > 0 && list().singleOrNull { it.id == expected.id } == expected)
-    check(expected.microphone == null || expected.microphone == audio)
-    check(inspect(playbackFile(expected.id), audio)?.hasAudio == audio)
-    open().use { check(export(expected.id, it) == expected.bytes) }
-}
+) = openVerified(expected, audio).use { it.copyVerified(audio, inspect, open) }
 
 private fun poster(file: File): Pair<Bitmap?, String?> {
     val reader = MediaMetadataRetriever()

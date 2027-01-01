@@ -385,7 +385,9 @@ class IsoLibraryActivity : Activity() {
             }
             progress(S.iso_library_copying)
             val resolver = applicationContext.contentResolver
-            controller.library({ store -> store.exportNeedsRepair(id) { checkNotNull(resolver.openOutputStream(uri, "wt")) } }) { result ->
+            controller.export({ it.openNeedsRepair(id) }, { source ->
+                source.copyTo { checkNotNull(resolver.openOutputStream(uri, "wt")) }
+            }) { result ->
                 if (alive) { notice(if (result.isSuccess) S.iso_library_exported else S.iso_library_export_error); load(id, id, true) }
             }
             return
@@ -403,13 +405,14 @@ class IsoLibraryActivity : Activity() {
         }
         progress(S.iso_library_copying)
         val resolver = applicationContext.contentResolver
-        controller.library({ store ->
+        val audio = snapshot.getBoolean("audio")
+        controller.export({ store ->
             val expected = IsoClipStore.Clip(id, snapshot.getLong("bytes"), snapshot.getLong("modified"),
                 IsoClipStore.Status.valueOf(checkNotNull(snapshot.getString("status"))),
                 if (snapshot.containsKey("microphone")) snapshot.getBoolean("microphone") else null)
-            store.exportVerified(expected, snapshot.getBoolean("audio")) {
-                checkNotNull(resolver.openOutputStream(uri, "wt"))
-            }
+            store.openVerified(expected, audio)
+        }, { source ->
+            source.copyVerified(audio) { checkNotNull(resolver.openOutputStream(uri, "wt")) }
         }) { result ->
             if (alive) {
                 notice(if (result.isSuccess) S.iso_library_exported else S.iso_library_export_error)

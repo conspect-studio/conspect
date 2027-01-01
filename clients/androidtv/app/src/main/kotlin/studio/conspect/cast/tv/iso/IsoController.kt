@@ -14,9 +14,11 @@ import studio.conspect.cast.tv.iso.camera.LocalIsoRecorder
 import studio.conspect.cast.tv.iso.store.IsoClipStore
 import studio.conspect.cast.tv.iso.store.IsoTiming
 import studio.conspect.cast.tv.iso.store.summary
+import java.io.Closeable
 import java.io.File
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 internal enum class IsoOutcome { SAVED, INTERRUPTED, FAILED, CANCELLED }
 
@@ -61,13 +63,15 @@ internal fun interface BothCapture {
 
 internal class BothResult(val video: IsoResult, val ready: Boolean, val mux: (File, File, File) -> Unit)
 
-/** Main-thread API. The process owns the disk queue and recorder, never an Activity. */
+/** Main-thread API. The process owns the disk queue, export lane and recorder, never an Activity.
+ * [disk] alone touches the store. [exports] may block on a document provider, so it must be a separate executor. */
 internal class IsoController(
     openStore: () -> IsoClipStore,
     private val usableBytes: () -> Long,
     private val permitted: (Boolean) -> Boolean,
     private val now: () -> Long,
     private val disk: Executor,
+    private val exports: Executor,
     private val main: Executor,
     private val later: Executor,
     private val audioCovered: (File) -> Boolean = ::audioCovered,
@@ -95,6 +99,7 @@ internal class IsoController(
                 micOnlyPermitted = { app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED },
                 now = SystemClock::elapsedRealtime,
                 disk = Executors.newSingleThreadExecutor(),
+                exports = Executors.newSingleThreadExecutor(),
                 main = Executor { handler.post(it) },
                 later = Executor { handler.postDelayed(it, 1000) },
             ) { options, started, finished ->
@@ -197,6 +202,32 @@ internal class IsoController(
         io(work) {
             state = state.copy(busy = false)
             done(it)
+        }
+    }
+
+    /**
+     * [prepare] checks the take and opens its source on the disk queue. [transfer] runs on the export lane without
+     * the store, so a slow or hung destination cannot delay the live rig's reserve or publish. The library stays busy
+     * until the transfer ends: nothing can delete the source meanwhile. The source is always closed here.
+     */
+    fun <S : Closeable> export(prepare: (IsoClipStore) -> S, transfer: (S) -> Unit, done: (Result<Unit>) -> Unit) {
+        if (busy) return done(Result.failure(IllegalStateException("Recorder busy")))
+        state = state.copy(busy = true)
+        fun finish(result: Result<Unit>) = main.execute {
+            state = state.copy(busy = false)
+            done(result)
+        }
+        disk.execute {
+            val source = runCatching { prepare(store) }.getOrElse {
+                finish(Result.failure(it))
+                return@execute
+            }
+            try {
+                exports.execute { finish(runCatching { source.use(transfer) }) }
+            } catch (rejected: RejectedExecutionException) {
+                runCatching { source.close() }
+                finish(Result.failure(rejected))
+            }
         }
     }
 

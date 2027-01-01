@@ -3,6 +3,7 @@ package studio.conspect.cast.tv.iso.library
 import android.app.Activity
 import android.app.Application
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
 import android.view.KeyEvent
@@ -12,7 +13,9 @@ import android.widget.Button
 import android.widget.ScrollView
 import android.widget.TextView
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
@@ -23,11 +26,15 @@ import studio.conspect.cast.tv.R
 import studio.conspect.cast.tv.iso.IsoController
 import studio.conspect.cast.tv.iso.store.IsoClipStore
 import studio.conspect.cast.tv.iso.store.IsoClipStore.Status
+import java.io.ByteArrayOutputStream
+import java.util.ArrayDeque
 import java.util.concurrent.Executor
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class IsoLibraryUiTest {
+    @get:Rule val temp = TemporaryFolder()
+
     private fun View.tree(): Sequence<View> = sequence {
         yield(this@tree)
         if (this@tree is ViewGroup) for (i in 0 until childCount) yieldAll(getChildAt(i).tree())
@@ -52,7 +59,7 @@ class IsoLibraryUiTest {
         val controller = IsoController(
             openStore = { reads++; error("Test store unavailable") },
             usableBytes = { 0L }, permitted = { false }, now = { 0L },
-            disk = direct, main = direct, later = direct,
+            disk = direct, exports = { error("Unexpected export") }, main = direct, later = direct,
         ) { _, _, _ -> error("Unexpected capture") }
         Robolectric.buildActivity(IsoLibraryActivity::class.java).create(state).start().resume().visible().use { owner ->
             val host = owner.get()
@@ -66,6 +73,69 @@ class IsoLibraryUiTest {
                 ReflectionHelpers.ClassParameter.from(Intent::class.java, null))
             assertEquals(readsBeforeResult + 1, reads)
             assertTrue(root().tree().filterIsInstance<TextView>().any { it.text == host.getString(R.string.iso_library_error) })
+        }
+    }
+
+    /** Returns from the picker and leaves the export lane stalled while the rig reserves. */
+    private fun pickerResult(request: Int, store: IsoClipStore, id: String, snapshot: Bundle?, out: ByteArrayOutputStream,
+        check: (finish: () -> Unit, opens: () -> Int) -> Unit) {
+        val jobs = ArrayDeque<Runnable>()
+        val exports = ArrayDeque<Runnable>()
+        val controller = IsoController(
+            openStore = { store }, usableBytes = { Long.MAX_VALUE }, permitted = { false }, now = { 0L },
+            disk = { jobs.add(it) }, exports = { exports.add(it) }, main = { jobs.add(it) }, later = { error("Unexpected timer") },
+        ) { _, _, _ -> error("Unexpected capture") }
+        fun drain() { while (jobs.isNotEmpty()) jobs.remove().run() }
+        val state = Bundle().apply { putString("picker", id); putBundle("snapshot", snapshot) }
+        Robolectric.buildActivity(IsoLibraryActivity::class.java).create(state).start().resume().visible().use { owner ->
+            val host = owner.get()
+            ReflectionHelpers.setField(host, "controller\$delegate", lazy { controller })
+            val uri = Uri.parse("content://studio.conspect.test/copy.mp4")
+            var opens = 0
+            shadowOf(host.applicationContext.contentResolver).registerOutputStreamSupplier(uri) { opens++; out }
+            ReflectionHelpers.callInstanceMethod<Unit>(host, "onActivityResult",
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, request),
+                ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, Activity.RESULT_OK),
+                ReflectionHelpers.ClassParameter.from(Intent::class.java, Intent().setData(uri)))
+            drain()
+            assertEquals(1, exports.size)
+            assertEquals(0, opens)
+            assertTrue(controller.busy)
+            var reserved = false
+            controller.reserveForRig(false) { reserved = it.isSuccess }
+            drain()
+            assertTrue(reserved)
+            check({ exports.remove().run(); drain() }, { opens })
+            assertFalse(controller.busy)
+        }
+    }
+
+    @Test fun rawExportOpensItsDestinationOnlyOnTheExportLane() {
+        val store = IsoClipStore(temp.root, reserveBytes = 0) { _, _ -> false }
+        val take = store.reserve(false, 1)
+        take.file.writeText("repair input")
+        assertNull(store.publish(take.id))
+        val out = ByteArrayOutputStream()
+        pickerResult(861, store, take.id, null, out) { finish, opens ->
+            finish()
+            assertEquals(1, opens())
+            assertEquals("repair input", out.toString())
+        }
+    }
+
+    @Test fun verifiedExportInspectsOnTheExportLaneBeforeOpeningItsDestination() {
+        val store = IsoClipStore(temp.root, reserveBytes = 0) { _, _ -> true }
+        val take = store.reserve(false, 1)
+        take.file.writeText("not an mp4")
+        val clip = checkNotNull(store.publish(take.id))
+        val snapshot = Bundle().apply {
+            putString("id", clip.id); putLong("bytes", clip.bytes); putLong("modified", clip.modifiedAtMillis)
+            putString("status", clip.status.name); putBoolean("microphone", false); putBoolean("audio", false)
+        }
+        pickerResult(860, store, clip.id, snapshot, ByteArrayOutputStream()) { finish, opens ->
+            finish()
+            assertEquals("the real probe rejects this file first", 0, opens())
+            assertEquals(clip, store.list().single())
         }
     }
 
