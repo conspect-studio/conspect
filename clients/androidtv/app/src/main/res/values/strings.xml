@@ -85,12 +85,6 @@
     <string name="live_alert_channel">Live broadcast alerts</string>
     <string name="live_haptic_channel">Live broadcast changes</string>
     <string name="live_quiet_channel">Live broadcast notes</string>
-    <string name="live_title_trying">Not sending · still trying</string>
-    <string name="live_title_sending">Still live</string>
-    <string name="live_mic_on">Camera + mic on air</string>
-    <string name="live_mic_off">Camera on air · mic not used</string>
-    <string name="live_mic_muted">Mic muted · camera still on air</string>
-    <string name="live_mic_in_call">Mic in call · picture still being sent</string>
     <string name="live_mute">Mute</string>
     <string name="live_unmute">Unmute</string>
     <string name="live_stop">Stop live</string>
@@ -100,8 +94,6 @@
     <string name="live_interrupted_text">Android closed Conspect. Open the app to check your connection before you go live again.</string>
     <string name="live_iso_interrupted_title">Recording interrupted · open Conspect</string>
     <string name="live_iso_interrupted_text">Android closed Conspect. Your recording may be incomplete. Open the app to check it.</string>
-    <string name="live_signin_title">Sign in again</string>
-    <string name="live_signin_text">Sending continues. Sign in when you can.</string>
     <string name="connected_sign_in">Sign in to go live</string>
     <string name="return_to_broadcast">Return to broadcast</string>
     <string name="live_signin_lost_title">Sign in to keep sending</string>
@@ -190,7 +182,5 @@
     <string name="live_not_started_title">Not live · nothing was sent</string>
     <string name="live_iso_failed_title">ISO recording failed</string>
     <string name="live_iso_saving">Saving ISO</string>
-    <string name="live_interrupted_late_title">Broadcast interrupted %1$d min ago</string>
-    <string name="live_interrupted_late_text">Tap to open the preview. Go live is one tap from there.</string>
     <string name="live_keeps_broadcasting">Conspect keeps broadcasting when you leave the app or lock the phone. Only Stop ends it.</string>
 </resources>
