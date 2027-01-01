@@ -181,11 +181,20 @@ jobs:
           tasks=(assembleDebug)
           release=true
           case "$FORM_FACTOR" in
-            tv) tasks+=(assembleDebugAndroidTest) ;;
-            iso-phone|iso-phone-mic|iso-phone-dual|iso-phone-reverse|iso-review-phone|iso-review-tablet|iso-review-pair|live-review-pair) tasks+=(assembleDebugAndroidTest); release=false ;;
+            tv|live-review-pair) tasks+=(assembleDebugAndroidTest) ;;
+            iso-phone|iso-phone-mic|iso-phone-dual|iso-phone-reverse|iso-review-phone|iso-review-tablet|iso-review-pair) tasks+=(assembleDebugAndroidTest); release=false ;;
           esac
           python3 -B scripts/gradle_retry.py ./gradlew --no-daemon "${tasks[@]}"
           if "$release"; then ./gradlew --no-daemon assembleRelease; fi
+      - name: exclude debug Live fixtures from the unsigned release APK
+        if: inputs.shell_form == 'live-review-pair'
+        run: |
+          PYTHONPATH=scripts python3 -B - <<'PY'
+          import ci_capture as cc
+          import ci_capture_shell as cs
+          cs.fixture_only_in_debug(cs.FIXTURE_ROOT)
+          cs.release_is_fixture_free(cc.RELEASE_APK)
+          PY
       - name: boot and capture
         timeout-minutes: ${{ endsWith(inputs.shell_form, '-review-pair') && 90 || 45 }}
         env:
