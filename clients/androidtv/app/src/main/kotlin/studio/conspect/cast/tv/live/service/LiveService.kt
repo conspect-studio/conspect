@@ -95,9 +95,9 @@ class LiveService : Service() {
             for (fx in c.on(LiveEvent.Restored(intent, exit, rebootedSince = bootedAtMs > intent.aliveAtMs))) when (fx) {
                 LiveEffect.ClearIntent -> persistLive("interrupted intent clear") { LiveIntentStore(intentFile(context)).clear() }
                 is LiveEffect.RecordOutcome -> {
-                    // Whether media went out is persisted with the intent (a start that never sent stays "Didn't go live").
+                    // The last heartbeat is the last known activity, not the time the app next opens.
                     persistLive("interrupted outcome") { OutcomeStore(outcomeFile(context)).record(
-                        OutcomeRecord.afterDeath(fx.outcome, intent, System.currentTimeMillis())) }
+                        OutcomeRecord.afterDeath(fx.outcome, intent, intent.aliveAtMs)) }
                     android.util.Log.i(ALERT_TAG, "outcome=${fx.outcome} sent=${intent.sent} by=$by")
                 }
                 is LiveEffect.PostInterrupted -> {
@@ -141,7 +141,7 @@ class LiveService : Service() {
             } ?: return
             persistLive("late-stop intent clear") { store.clear() }
             persistLive("late-stop outcome") { OutcomeStore(outcomeFile(context)).record(
-                OutcomeRecord.afterDeath(Outcome.STOPPED_BY_YOU, intent, System.currentTimeMillis())) }
+                OutcomeRecord.afterDeath(Outcome.STOPPED_BY_YOU, intent, intent.aliveAtMs)) }
             context.getSystemService(NotificationManager::class.java)?.cancel(LiveNotifications.ID_ALERT)
             android.util.Log.i(ALERT_TAG, "corrected to=STOPPED_BY_YOU sent=${intent.sent}")
         }
