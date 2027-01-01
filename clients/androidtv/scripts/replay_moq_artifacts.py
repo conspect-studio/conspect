@@ -1,8 +1,8 @@
 """Replay the moq-probe verdicts over a saved run's artifacts (lead, #1070: script errors show in seconds, not after a
 50-minute emulator run). Usage: replay_moq_artifacts.py <artifact dir> [<run log>]. The run log (gh run view --log)
 supplies the events; without it there are none and the receiver rows are skipped. The stored command timings
-(started_ms, applied_ms) come from the log's results line or the evidence artifact's provenance.json; an event with
-neither is timed from when its log line was printed, after its commands returned."""
+(started_ms, applied_ms) come from each event line, or from older results lines or provenance.json. Without any of
+these timings, replay uses the timestamp of the event line, printed after its commands returned."""
 import json
 import re
 import sys
@@ -14,7 +14,8 @@ import ci_moq_probe as mp
 def events_from_log(text: str) -> list[dict]:
     out = []
     for m in re.finditer(r'(\d{4}-\d\d-\d\dT[\d:.]+)Z background event t=(\d+)s (\S+) exit=\[((?:-?\d+(?:, -?\d+)*)?)\]'
-                         r'(?: offset_ms=(-?\d+|None) clock_error_ms=([\d.]+|None))?', text):
+                         r'(?: offset_ms=(-?\d+|None) clock_error_ms=([\d.]+|None))?'
+                         r'(?: started_ms=(\d+) applied_ms=(\d+))?', text):
         from datetime import datetime, timezone
         ts = datetime.fromisoformat(m.group(1)[:26]).replace(tzinfo=timezone.utc).timestamp()
         codes = [int(code) for code in m.group(4).split(',') if code.strip()]
@@ -22,6 +23,8 @@ def events_from_log(text: str) -> list[dict]:
         # Runs before the measured offset (9e82f26c and older) log none: their events replay as "clock not measured".
         if m.group(5) not in (None, 'None') and m.group(6) not in (None, 'None'):
             row.update(offset_ms=int(m.group(5)), clock_error_ms=float(m.group(6)))
+        if m.group(7) is not None:
+            row.update(started_ms=int(m.group(7)), applied_ms=int(m.group(8)))
         out.append(row)
     return out
 
@@ -54,7 +57,7 @@ def replay(art: Path, log: Path | None) -> dict:
         recv = found.get('receiver.log')
         log_text = log.read_text() if log is not None else ''
         stored = stored_timings(art, log_text)
-        done = [{**event, **stored.get(event['event'], {})} for event in events_from_log(log_text)]
+        done = [{**stored.get(event['event'], {}), **event} for event in events_from_log(log_text)]
         result['state_change'] = mp.state_changes(out, done)
         result['path_cuts'] = mp.path_cuts(out, done)
         result['unproven_outside_cuts'] = mp.unproven_outside_cuts(out, done)

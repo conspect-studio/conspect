@@ -2627,7 +2627,8 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
         done.append(dict(t=at, event=label, exit=codes, unix_ms=int(time.time() * 1000), started_ms=started_ms,
                          applied_ms=applied_ms or started_ms, **clk))
         print(f'background event t={at}s {label} exit={codes} offset_ms={clk["offset_ms"]} '
-              f'clock_error_ms={clk["clock_error_ms"]}', file=sys.stderr)
+              f'clock_error_ms={clk["clock_error_ms"]} started_ms={started_ms} '
+              f'applied_ms={applied_ms or started_ms}', file=sys.stderr, flush=True)
     worker.join(timeout=bg_seconds(events) + 240)
     leg_log(device, 'background', logs)
     out = result.get('out', '')

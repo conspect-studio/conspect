@@ -25,7 +25,9 @@ class ReplayTest(unittest.TestCase):
         out = ''.join(f'INSTRUMENTATION_STATUS: moq_bg_view=unix_ms={at + ms},leg=a,sending={sending}\n'
                       for ms, sending in ((-1000, 'true'), (1200, 'false')))
         out += 'INSTRUMENTATION_STATUS: moq_bg_tick=t=1,video=30,audio=47,leases=1\n'
-        for source, log_text, record in (('provenance', line, dict(background_network_commands=[stored])),
+        timed_line = line.rstrip('\n') + f' started_ms={at} applied_ms={at + 100}\n'
+        for source, log_text, record in (('failed run event line', timed_line, None),
+                                         ('provenance', line, dict(background_network_commands=[stored])),
                                          ('results line', line + results, None)):
             with self.subTest(source), tempfile.TemporaryDirectory() as tmp:
                 art = Path(tmp)
