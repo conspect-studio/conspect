@@ -825,8 +825,9 @@ class DeadLinkTest(unittest.TestCase):
 
 class CombinedTest(unittest.TestCase):
     """Probe-based combined round: sending, return playing and the ISO through a 15 s cut (lead, #1070)."""
-    EVENTS = [dict(event='network-off', unix_ms=60_000, offset_ms=0, clock_error_ms=5, exit=[0]),
-              dict(event='network-on', unix_ms=75_000, offset_ms=0, clock_error_ms=5, exit=[0])]
+    CLOCK = mp.clock_offset(lambda: 1.0055, iter([1.0, 1.011]).__next__, samples=1)
+    EVENTS = [dict(event='network-off', unix_ms=60_000, **CLOCK, exit=[0]),
+              dict(event='network-on', unix_ms=75_000, **CLOCK, exit=[0])]
     CLEAN = dict(gaps_over_100ms=0, regressions=0, repeats=0, video_packet_order_violations=0, audio_coverage_ok=True,
                  picture_span_us_floor=150_000_000)
     RECEIVER = {s: (30, 47) for s in range(76, 149)}
@@ -1482,8 +1483,8 @@ class ClockOffsetTest(unittest.TestCase):
         out = '\n'.join(tick.format(t=i, ms=(1000 + i) * 1000 - 300) for i in range(1, 20))
         recv = '\n'.join(f'RECV-SECOND unix_ms={(1000 + i) * 1000 + 600} session=1 video=30 audio=47' for i in range(1, 20))
         self.assertEqual(1.0, mp.delivery(out, recv, [], 120, offset_ms=-800)['audio_ratio'])
-        ev = [dict(event='network-off', unix_ms=60_800, offset_ms=-800, clock_error_ms=5, exit=[0]),
-              dict(event='network-on', unix_ms=75_800, offset_ms=-800, clock_error_ms=5, exit=[0])]
+        ev = [dict(event='network-off', unix_ms=60_800, offset_ms=-800, clock_error_ms=5.5, exit=[0]),
+              dict(event='network-on', unix_ms=75_800, offset_ms=-800, clock_error_ms=5.5, exit=[0])]
         lines = [f'INSTRUMENTATION_STATUS: moq_combined_tick=unix_ms={s * 1000 + 500},video={0 if 60 <= s < 75 else 30},'
                  f'audio=47,sending={str(not 60 <= s < 75).lower()},return_playing=true,'
                  f'return_frames={0 if 60 <= s < 75 else 48000},iso=true,iso_problem=null'
