@@ -667,7 +667,8 @@ internal class LiveRig(
 
     /** The camera in use (null without one) and whether a switch is possible now (two cameras, no ISO take). */
     val cameraId: String? get() = video?.cameraId
-    val canSwitch: Boolean get() = video != null && CameraChoice.switchable(video.cameras) && iso == null && !switcher.busy
+    private val isoBlocksSwitch: Boolean get() = cameraRequiredForIso(iso != null, isoLifecycle.wanted)
+    val canSwitch: Boolean get() = video != null && CameraChoice.switchable(video.cameras) && !isoBlocksSwitch && !switcher.busy
     /** The camera gives fewer frames than the configured rate (low light), said on the screen (#1156). */
     val lowLight: String? get() = video?.slowCamera
     /** A switch is under way (the button waits: lead, five fast taps end on one camera). */
@@ -682,11 +683,11 @@ internal class LiveRig(
      * The person's camera switch while live (lead, #1070): only the camera restarts, on the other side. The live
      * encoder, its size and rate, the publisher and the mic carry on: sound is never interrupted and the encoder
      * resamples a camera that cannot give the sent size. The catalog's turn follows the new sensor. Refused while an
-     * ISO take records: its file has one orientation and size (the button says so). Rig thread.
+     * ISO take opens or records: its file has one orientation and size. Rig thread.
      */
     fun switchCamera() = h.post {
         val v = video ?: return@post
-        if (!running || iso != null) return@post
+        if (!running || isoBlocksSwitch) return@post
         // One switch at a time: a tap while one is under way does nothing (no queue of restarts).
         val to = switcher.tap(v.cameras, v.cameraId, nowMs()) ?: return@post
         cancelStepRetry()

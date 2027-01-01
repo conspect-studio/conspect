@@ -3,7 +3,7 @@ package studio.conspect.cast.tv.live.service
 /** Rig-thread ISO ownership and async-open fencing. */
 internal class IsoLifecycle {
     private var generation = 0L
-    var wanted: Boolean = false
+    @Volatile var wanted: Boolean = false // Also read by the UI to disable camera switching.
         private set
     var openPending: Boolean = false
         private set
