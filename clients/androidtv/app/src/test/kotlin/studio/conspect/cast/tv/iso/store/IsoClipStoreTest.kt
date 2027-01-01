@@ -107,6 +107,27 @@ class IsoClipStoreTest {
         assertEquals(stalled.id, store().recover().single().id)
     }
 
+    @Test fun aFailedRepairKeepsThePendingTakeForTheNextRecovery() {
+        val take = store().reserve(true, 10)
+        take.file.writeText("audio")
+        var validations = 0
+        val failing = IsoClipStore(temp.root, repairMedia = { throw IOException("transient repair failure") }) { _, _ ->
+            validations++
+            true
+        }
+        assertThrows(IOException::class.java) { failing.publish(take.id, IsoClipStore.Status.INTERRUPTED) }
+        assertTrue(failing.recover().isEmpty())
+        assertEquals(0, validations)
+        assertEquals("audio", take.file.readText())
+        assertTrue(failing.list().isEmpty())
+        assertTrue(failing.incompleteIds().isEmpty())
+        val retried = store().recover().single()
+        assertEquals(take.id, retried.id)
+        assertEquals(true, retried.microphone)
+        assertEquals(IsoClipStore.Status.RECOVERED, retried.status)
+        assertEquals("audio", store().playbackFile(take.id).readText())
+    }
+
     @Test fun interruptedTakesRetainStatusAndMediaAcrossRestarts() {
         val old = store()
         for (status in IsoClipStore.Status.values()) {

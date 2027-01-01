@@ -17,6 +17,7 @@ class IsoClipStore(
     private val reserveBytes: Long = 64L * 1024 * 1024,
     private val usableBytes: (File) -> Long = { it.usableSpace },
     private val syncMedia: (File) -> Unit = { file -> file.inputStream().use { it.fd.sync() } },
+    private val repairMedia: (File) -> Unit = { IsoFragments.truncateToFragments(it) },
     private val validator: (File, Boolean) -> Boolean,
 ) {
     constructor(noBackupFilesDir: File, validator: (File, Boolean) -> Boolean) :
@@ -150,7 +151,7 @@ class IsoClipStore(
         }
         // A fragmented take that ended on a fault (encoder error, disk full) keeps every whole fragment.
         // If repair hits a transient I/O error, keep the pending name for the next recovery attempt.
-        if (status != Status.COMPLETE && source.length() > 0) IsoFragments.truncateToFragments(source)
+        if (status != Status.COMPLETE && source.length() > 0) repairMedia(source)
         val valid = source.length() > 0 && validator(source, source == mic)
         // Flush valid media on the I/O worker before making it playable or reclaiming inputs.
         // A reported sync error leaves the pending name for recovery, not an invalid clip.
