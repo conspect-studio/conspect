@@ -54,8 +54,8 @@ internal class PkceRequest(val verifier: String, val challenge: String, val stat
         require(q > 0 && redirect.substring(0, q) == OAuthConfig.REDIRECT_URI) { "unexpected redirect" }
         val frag = redirect.indexOf('#').let { if (it < 0) redirect.length else it }
         val params = parseForm(redirect.substring(q + 1, frag))
-        params["error"]?.let { throw OAuthError(it.single()) }
         require(params["state"] == listOf(state)) { "state mismatch" }
+        params["error"]?.let { throw OAuthError(it.single()) }
         val code = params["code"]?.singleOrNull()
         require(!code.isNullOrEmpty()) { "missing code" }
         code

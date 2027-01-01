@@ -20,7 +20,10 @@ internal class SignIn(
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val tokenUrl: String = OAuthConfig.TOKEN,
 ) {
-    companion object { const val PENDING_TTL_MS = 10 * 60_000L }
+    companion object {
+        const val PENDING_TTL_MS = 10 * 60_000L
+        private val pendingLock = Any()
+    }
 
     sealed class Result {
         data class SignedIn(val tokens: Tokens) : Result()
@@ -31,22 +34,27 @@ internal class SignIn(
     }
 
     /** A new request: persisted, then its authorize URL for the Custom Tab. */
-    fun begin(random: SecureRandom = SecureRandom()): String {
+    fun begin(random: SecureRandom = SecureRandom()): String = synchronized(pendingLock) {
         val p = PkceRequest.create(random)
         val tmp = File(pendingFile.parentFile, pendingFile.name + ".tmp")
         tmp.writeText(JSONObject().put("v", p.verifier).put("s", p.state).put("at", nowMs()).toString())
         check(tmp.renameTo(pendingFile))
-        return p.authorizeUrl()
+        p.authorizeUrl()
     }
 
     /** True when a redirect is the registered callback (anything else is not ours to handle). */
     fun isCallback(uri: String?): Boolean = uri != null && uri.startsWith(OAuthConfig.REDIRECT_URI + "?")
 
-    /** The redirect: take the pending request once, check state, exchange the code. Network: call off the main thread. */
+    /** Consume only a matching callback across Activity instances. Exchange outside the lock, off the main thread. */
     fun complete(redirect: String): Result {
-        val pending = take() ?: return Result.Refused("no_pending_request")
-        val code = pending.codeFrom(redirect).getOrElse { e ->
-            return Result.Refused((e as? OAuthError)?.code ?: "invalid_redirect")
+        val (pending, code) = synchronized(pendingLock) {
+            val request = readPending() ?: return Result.Refused("no_pending_request")
+            val result = request.codeFrom(redirect)
+            val error = result.exceptionOrNull()
+            if (error != null && error !is OAuthError) return Result.Refused("invalid_redirect")
+            if (!pendingFile.delete()) return Result.Refused("no_pending_request")
+            if (error is OAuthError) return Result.Refused(error.code)
+            request to result.getOrThrow()
         }
         val r = runCatching {
             http.call("POST", tokenUrl, null, pending.tokenForm(code), "application/x-www-form-urlencoded")
@@ -66,12 +74,13 @@ internal class SignIn(
         return Result.Refused(error ?: "http_${r.status}")
     }
 
-    private fun take(): PkceRequest? {
+    private fun readPending(): PkceRequest? {
         if (!pendingFile.isFile) return null
         val o = runCatching { JSONObject(pendingFile.readText()) }.getOrNull()
-        pendingFile.delete()
-        o ?: return null
-        if (nowMs() - o.optLong("at") !in 0..PENDING_TTL_MS) return null
+        if (o == null || nowMs() - o.optLong("at") !in 0..PENDING_TTL_MS) {
+            pendingFile.delete()
+            return null
+        }
         val v = o.optString("v"); val s = o.optString("s")
         if (v.isEmpty() || s.isEmpty()) return null
         return PkceRequest(v, PkceRequest.challenge(v), s)

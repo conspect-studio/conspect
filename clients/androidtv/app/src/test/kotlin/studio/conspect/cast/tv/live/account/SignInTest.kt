@@ -97,6 +97,19 @@ class SignInTest {
             after.complete("studio.conspect.cast.tv:/oauth2/callback?code=abc&state=$state"))
     }
 
+    @Test fun unrelatedRedirectsDoNotConsumeTheRealBrowserRequest() {
+        val http = Http(ArrayDeque(listOf(okTokens)))
+        val s = SignIn(http, file())
+        val state = params(s.begin())["state"]!!
+        val callback = "studio.conspect.cast.tv:/oauth2/callback?"
+        for (query in listOf("code=x&state=wrong", "error=access_denied&state=wrong", "code=x&state=$state&state=x")) {
+            assertEquals(SignIn.Result.Refused("invalid_redirect"), s.complete(callback + query))
+        }
+        assertTrue(http.forms.isEmpty())
+        assertTrue(s.complete(callback + "code=abc&state=$state") is SignIn.Result.SignedIn)
+        assertEquals(1, http.forms.size)
+    }
+
     @Test fun forgedStaleOrRefusedRedirectsAreRefusedWithoutACall() {
         val http = Http(ArrayDeque())
         var now = 0L
@@ -108,7 +121,9 @@ class SignInTest {
         assertEquals(SignIn.Result.Refused("no_pending_request"), s.complete("studio.conspect.cast.tv:/oauth2/callback?code=abc&state=$state"))
         now = 0
         val st2 = params(s.begin())["state"]!!
-        assertEquals(SignIn.Result.Refused("access_denied"), s.complete("studio.conspect.cast.tv:/oauth2/callback?error=access_denied&state=$st2"))
+        val denied = "studio.conspect.cast.tv:/oauth2/callback?error=access_denied&state=$st2"
+        assertEquals(SignIn.Result.Refused("access_denied"), s.complete(denied))
+        assertEquals(SignIn.Result.Refused("no_pending_request"), s.complete(denied))
         assertTrue(http.forms.isEmpty())
         assertFalse(s.isCallback("https://evil.example/oauth2/callback?code=x"))
         assertTrue(s.isCallback("studio.conspect.cast.tv:/oauth2/callback?code=x&state=y"))
