@@ -3,6 +3,7 @@ package studio.conspect.cast.tv.live.moq
 import android.os.SystemClock
 import dev.moq.Moq
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -104,6 +105,7 @@ internal class MoqPublisher(
     /** Diagnostic redial timeline, every time (no URLs or tickets): "<name> <elapsed ms>" for lost:<kind>, retry:<ms>,
      *  dial, lease, dialled, announced, first-key. Splits a recovery into detection, backoff, lease, dial and key. */
     private val timeline: (String) -> Unit = {},
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
     /** One connection per lease URL; a test gives its own. */
     private val connect: suspend (String, MoqTls) -> Moq = { url, t -> dialMoq(url, t) },
 ) {
@@ -113,7 +115,7 @@ internal class MoqPublisher(
     init { require(wantVideo || wantAudio) }
 
     /** Fault boundary: an unexpected throw in one job is logged and ends that job, never the process. */
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO +
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher +
         kotlinx.coroutines.CoroutineExceptionHandler { _, t -> studio.conspect.cast.tv.live.media.Faults.report("publish", t) })
     private val machine = LegMachine(TransportPolicy(listOf(Transport.MOQ)))
     private val lock = Any()
@@ -143,13 +145,13 @@ internal class MoqPublisher(
      * Written into a connection while [AckWatch] judged the peer silent (300 ms without acknowledged progress) and never
      * confirmed afterwards (lead: "sent, not confirmed"). It can only see what the watch sees: in run 51949868154 the
      * path-dead-2 cut was never judged silent (lone peer probes counted as replies), so units the receiver never got
-     * stayed out of it. With acknowledged progress as the evidence, the same cut now counts here.
+     * stayed out of it. With acknowledged progress as the evidence, the same cut now counts here. Successful writes
+     * that return after their leg retired also count here: they can no longer be confirmed by a live watcher.
      */
     @Volatile var unconfirmedVideo = 0L
         private set
     @Volatile var unconfirmedAudio = 0L
         private set
-    @Volatile private var peerSilent = false
     @Volatile private var avcC: ByteArray? = null
     @Volatile private var otherDevice = false
 
@@ -164,8 +166,6 @@ internal class MoqPublisher(
 
         fun audioInit(asc: ByteArray) = MoqAudioInit(MoqAudioFormat.AAC, asc)
     }
-    private var pendingV = 0L
-    private var pendingA = 0L
     /** Units with no open leg (dialling, redialling, ended): by design, never buffered stale. */
     @Volatile var droppedOffline = 0L
         private set
@@ -179,7 +179,11 @@ internal class MoqPublisher(
         val videoOut: MoqMediaProducer?, val audioOut: MoqMediaProducer?, val audio: Boolean, val asc: ByteArray?,
     ) {
         var hedge: Hedge? = null // under lock
-        @Volatile var peerStalled = false // Only this leg's acknowledgement watcher writes it.
+        // Read and written under lock; no acknowledgement or pending write belongs to another leg.
+        var peerStalled = false
+        var peerSilent = false
+        var pendingV = 0L
+        var pendingA = 0L
         // A write can fail as soon as this leg is visible. close() must see every job even before start().
         val jobs = listOfNotNull(
             scope.launch(start = CoroutineStart.LAZY) { watchClosed(this@Leg) },
@@ -269,7 +273,7 @@ internal class MoqPublisher(
             val payload = if (videoFormat == studio.conspect.cast.tv.live.session.VideoFormat.AVC1)
                 studio.conspect.cast.tv.live.media.Avc1.frame(u.payload) else u.payload
             p.writeFrame(MoqFrame(payload, u.ptsUs.toULong()))
-            if (peerSilent) pendingV++ else sentVideo++
+            accountWrite(l, video = true)
             reached("first-video")
         } catch (e: Throwable) { droppedWrite++; fail(l, e) }
     }
@@ -279,11 +283,22 @@ internal class MoqPublisher(
         val p = l?.audioOut ?: run { droppedOffline++; return }
         try {
             p.writeFrame(MoqFrame(u.payload, u.ptsUs.toULong()))
-            if (peerSilent) pendingA++ else sentAudio++
+            accountWrite(l, video = false)
             reached("first-audio")
             // One group per ~100 ms (moq-interop.md publish rule 6): bounded latency, low per-group overhead.
             if (++l.audioSinceCut >= AUDIO_FRAMES_PER_GROUP) { l.audioSinceCut = 0; p.cut() }
         } catch (e: Throwable) { droppedWrite++; fail(l, e) }
+    }
+
+    // The producer call stays outside the lock. Its result can arrive after a loss or a warm switch.
+    private fun accountWrite(l: Leg, video: Boolean) = synchronized(lock) {
+        if (leg !== l) {
+            if (video) unconfirmedVideo++ else unconfirmedAudio++
+        } else if (l.peerSilent) {
+            if (video) l.pendingV++ else l.pendingA++
+        } else {
+            if (video) sentVideo++ else sentAudio++
+        }
     }
 
     private fun fail(from: Leg, e: Throwable) {
@@ -322,6 +337,7 @@ internal class MoqPublisher(
                 terminal = machine.state.terminal
                 if (terminal || e is LegEvent.Lost) {
                     ended = leg
+                    ended?.let { settlePending(it, confirmed = false) }
                     leg = null; status = null
                 }
             }
@@ -341,7 +357,6 @@ internal class MoqPublisher(
     }
 
     private fun teardown(old: Leg?) {
-        settlePending(confirmed = false)
         if (old != null) dropWarmLease(old, "teardown")
         old?.close()
     }
@@ -395,14 +410,15 @@ internal class MoqPublisher(
             val accepted = synchronized(lock) {
                 if (replacing != null) {
                     // Only over the stalled live leg it replaces (whose ingest session the claim just superseded).
-                    if (machine.state !is LegState.Live || leg !== replacing) false else { status = null; leg = l; true }
+                    if (machine.state !is LegState.Live || leg !== replacing) false else {
+                        settlePending(replacing, confirmed = false)
+                        status = null; leg = l; true
+                    }
                 } else if (machine.state !is LegState.Connecting || leg != null) false else { leg = l; true }
             }
             if (!accepted) { l.close(); return }
             owner = l
             if (replacing != null) {
-                // The old leg's units written during the stall were never acknowledged.
-                settlePending(confirmed = false)
                 stallSwitches++
                 replacing.close()
                 mark("switched")
@@ -418,11 +434,12 @@ internal class MoqPublisher(
     }
 
     /** Units written while the peer was silent: confirmed if it acknowledges again, else unconfirmed for good. */
-    @Synchronized private fun settlePending(confirmed: Boolean) {
-        if (confirmed) { sentVideo += pendingV; sentAudio += pendingA }
-        else { unconfirmedVideo += pendingV; unconfirmedAudio += pendingA }
-        pendingV = 0; pendingA = 0
-        peerSilent = false
+    private fun settlePending(l: Leg, confirmed: Boolean) {
+        // Caller holds lock: confirmation and retirement must be ordered with encoder results.
+        if (confirmed) { sentVideo += l.pendingV; sentAudio += l.pendingA }
+        else { unconfirmedVideo += l.pendingV; unconfirmedAudio += l.pendingA }
+        l.pendingV = 0; l.pendingA = 0
+        l.peerSilent = false
     }
 
     /** The screen's truth: the live leg is kept, but nothing came back for [AckWatch.SILENT_MS]. */
@@ -462,27 +479,42 @@ internal class MoqPublisher(
             // in the step that saw the cut, and a 250 ms grid added up to a step to the 1.25 s silence). The silence
             // threshold is unchanged, so a finer grid cannot turn a healthy gap into a stall.
             delay(AckWatch.STEP_MS)
+            if (leg !== l) return
             val st = runCatching { l.moq.session.stats() }.getOrNull() ?: continue
             val now = nowMs()
             val before = w.unprovenSteps
             val verdict = w.sample(st.packetsSent?.toLong(), st.packetsReceived?.toLong(), now, rttUs = st.rttUs?.toLong())
-            unprovenSteps += w.unprovenSteps - before
-            when (StallPolicy.on(verdict, peerSilent, l.peerStalled)) {
+            val action = synchronized(lock) {
+                if (leg !== l) return // Cancellation does not interrupt a synchronous stats read.
+                unprovenSteps += w.unprovenSteps - before
+                StallPolicy.on(verdict, l.peerSilent, l.peerStalled).also {
+                    when (it) {
+                        StallPolicy.Action.NONE -> Unit
+                        StallPolicy.Action.CONFIRM -> settlePending(l, confirmed = true)
+                        StallPolicy.Action.RECOVER -> {
+                            settlePending(l, confirmed = true)
+                            l.peerStalled = false; stalledAt = -1; stallsRecovered++
+                        }
+                        StallPolicy.Action.HOLD_UNCONFIRMED -> l.peerSilent = true
+                        StallPolicy.Action.STALL -> { l.peerStalled = true; stalledAt = now; stalls++ }
+                    }
+                }
+            }
+            when (action) {
                 StallPolicy.Action.NONE -> {}
                 // Lead (run 51949868154, path-dead-2 missed): the steps are marked at every silence window, not only at
                 // a stall, so a missed cut shows what the watch saw.
-                StallPolicy.Action.CONFIRM -> { mark("ack-steps:${w.recent.joinToString(";")}"); settlePending(confirmed = true) }
+                StallPolicy.Action.CONFIRM -> mark("ack-steps:${w.recent.joinToString(";")}")
                 StallPolicy.Action.RECOVER -> {
-                    settlePending(confirmed = true)
                     dropWarmLease(l)
-                    l.peerStalled = false; stalledAt = -1; stallsRecovered++; mark("stall-recovered"); view()
+                    mark("stall-recovered"); view()
                 }
-                StallPolicy.Action.HOLD_UNCONFIRMED -> { peerSilent = true; mark("silent") }
+                StallPolicy.Action.HOLD_UNCONFIRMED -> mark("silent")
                 StallPolicy.Action.STALL -> {
-                    l.peerStalled = true; stalledAt = now; stalls++; mark("stalled"); mark("ack-steps:${w.recent.joinToString(";")}"); view(); warmLease(l)
+                    mark("stalled"); mark("ack-steps:${w.recent.joinToString(";")}"); view(); warmLease(l)
                 }
             }
-            if (l.peerStalled && stalledAt >= 0 && StallPolicy.switchNow(now - stalledAt + AckWatch.SILENT_MS, offline)) {
+            if (stalledAt >= 0 && leg === l && StallPolicy.switchNow(now - stalledAt + AckWatch.SILENT_MS, offline)) {
                 mark("stall-switch")
                 return switchLeg(l)
             }

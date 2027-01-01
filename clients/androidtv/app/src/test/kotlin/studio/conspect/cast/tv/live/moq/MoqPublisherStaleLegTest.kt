@@ -3,6 +3,11 @@ package studio.conspect.cast.tv.live.moq
 import android.app.Application
 import dev.moq.Moq
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -47,12 +52,14 @@ class MoqPublisherStaleLegTest {
         val broadcast = Broadcast()
         @Volatile var noReplies = false
         @Volatile var repliesResume = false
+        var beforeStats: () -> Unit = {}
         private val received = AtomicLong()
         private val sent = AtomicLong()
         override suspend fun closed() { end.await() }
         override fun publish(): MoqOriginProducer = Origin(broadcast)
         override fun shutdown() = Unit
         override fun stats(): MoqConnectionStats {
+            beforeStats()
             check(noReplies)
             val replies = if (repliesResume) received.incrementAndGet().toULong() else 0uL
             return MoqConnectionStats(null, null, null, null, null, null, sent.incrementAndGet().toULong(), replies, null)
@@ -116,15 +123,18 @@ class MoqPublisherStaleLegTest {
     private val views = CopyOnWriteArrayList<PublishView>()
     /** Runs inside the publisher at each timeline mark. */
     @Volatile private var onMark: (String) -> Unit = {}
-    private val publisher = MoqPublisher(EnginePublishLeases(engine, "https://engine.test", SOURCE, { "token" }, CLOCK),
+    private val publisher = newPublisher()
+
+    private fun newPublisher(clock: () -> Long = CLOCK, dispatcher: CoroutineDispatcher = Dispatchers.IO) =
+        MoqPublisher(EnginePublishLeases(engine, "https://engine.test", SOURCE, { "token" }, clock),
         MoqTls(), wantVideo = true, wantAudio = false, videoHint = 320 to 180, audioConfig = { null }, quality = null,
-        requestKeyframe = {}, applyQuality = {}, onView = { views += it }, nowMs = CLOCK, timeline = { onMark(it) },
+        requestKeyframe = {}, applyQuality = {}, onView = { views += it }, nowMs = clock, timeline = { onMark(it) },
         connect = { _, _ ->
             val session = Session().also { sessions += it }
             // The library's constructor is internal to its module.
             Moq::class.java.getDeclaredConstructor(MoqSession::class.java, MoqClient::class.java)
                 .apply { isAccessible = true }.newInstance(session, Client())
-        })
+        }, dispatcher = dispatcher)
 
     @After fun end() {
         publisher.stop()
@@ -185,6 +195,51 @@ class MoqPublisherStaleLegTest {
         publisher.video(EncodedUnit(byteArrayOf(1), 1L, true))
         live(dials = 2)
         assertEquals(1L, publisher.redials)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aSilentStatsResultThatReturnsAfterRetirementCannotPoisonTheNewLeg() {
+        val scheduler = TestCoroutineScheduler()
+        val subject = newPublisher({ scheduler.currentTime }, StandardTestDispatcher(scheduler))
+        try {
+            subject.start()
+            scheduler.runCurrent()
+            val first = sessions.single().apply { noReplies = true }
+            var retiredInStats = false
+            first.beforeStats = {
+                // First watcher sample at 100 ms, then the 300 ms silence verdict at 400 ms.
+                if (scheduler.currentTime == 400L) {
+                    retiredInStats = true
+                    subject.networkLost()
+                    subject.networkChanged()
+                    // The synchronous stats call now returns the retired leg's SILENT sample.
+                }
+            }
+            scheduler.advanceTimeBy(400)
+            scheduler.runCurrent()
+            assertTrue(retiredInStats)
+            assertEquals(2, sessions.size)
+            assertTrue(latest?.leg is LegState.Live)
+
+            subject.video(EncodedUnit(byteArrayOf(1), 1L, true))
+            assertEquals("the new leg starts with healthy accounting", 1L, subject.sentVideo)
+            assertEquals(0L, subject.unconfirmedVideo)
+        } finally {
+            subject.stop()
+            scheduler.advanceUntilIdle()
+        }
+    }
+
+    @Test fun aSuccessfulWriteThatReturnsAfterRetirementIsNotCreditedToTheNewLeg() {
+        firstLeg()
+        sessions[0].broadcast.video.write = { replaceLeg() }
+        publisher.video(EncodedUnit(byteArrayOf(1), 1L, true))
+        assertEquals(0L, publisher.sentVideo)
+        assertEquals(1L, publisher.unconfirmedVideo)
+
+        publisher.video(EncodedUnit(byteArrayOf(2), 2L, true))
+        assertEquals(1L, publisher.sentVideo)
+        assertEquals(1L, publisher.unconfirmedVideo)
     }
 
     @Test fun aSwitchPublishesTheNewKeyframeGateAndProducerBeforeTheOldBroadcastFinishes() {
