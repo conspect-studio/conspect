@@ -1062,6 +1062,23 @@ class ScreenStateTest(unittest.TestCase):
         self.assertIn('FATAL EXCEPTION', lines[0])
         self.assertIn('UnsupportedOperationException', lines[1])
 
+    def test_stress_round_requires_two_increasing_samples_after_completion(self):
+        def sent(t, count):
+            return f'{t}.000 10 11 I LiveLab: sent video={count} audio=99\n'
+
+        pre = sent(1, 100) + sent(2, 300)
+        done = f'3.000 10 11 I LiveLab: stress done n={mp.STRESS_RESTARTS}\n'
+        for post, passes in (('', False), (sent(4, 400), False),
+                             (sent(4, 400) + sent(6, 400), False),
+                             (sent(4, 400) + sent(6, 460), True)):
+            with self.subTest(post=post), tempfile.TemporaryDirectory() as tmp:
+                device = Mock()
+                device.raw.side_effect = lambda *a, **kw: subprocess.CompletedProcess(
+                    a, 0, (pre + done + post if '-b' in a else sent(1, 100)).encode())
+                sh = lambda command, *args: '10' if command == 'pidof' else done
+                failures = mp.stress_round(device, Mock(), sh, Path(tmp), sleep=lambda _: None)
+                self.assertEqual(passes, not failures, failures)
+
 
 class FatalAttributionTest(unittest.TestCase):
     def test_another_process_is_reported_not_counted(self):

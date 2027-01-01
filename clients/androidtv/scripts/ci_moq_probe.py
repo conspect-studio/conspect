@@ -2251,7 +2251,6 @@ def stress_verdict(pid: str, now_pid: str, done: bool, before: int, after: int, 
 def stress_round(device, op, sh, logs: Path, sleep=time.sleep) -> list[str]:
     """Rebuild the live encoder STRESS_RESTARTS times (every 10th a camera or ISO rebuild) and check the process."""
     pid = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
-    before = sent_video(lab_logs(device))
     op('stress', '--es', 'n', str(STRESS_RESTARTS))
     done = False
     for _ in range(STRESS_WAIT_S // 2):
@@ -2259,16 +2258,21 @@ def stress_round(device, op, sh, logs: Path, sleep=time.sleep) -> list[str]:
         if 'stress done' in sh('logcat', '-d', '-s', 'LiveLab:I'):
             done = True
             break
-    sleep(4)
+    sleep(6)  # Allow at least two samples after completion on the lab's two-second cadence.
     text = device.raw('shell', 'logcat', '-d', '-v', 'epoch', '-b', 'main', '-b', 'crash', '-s', 'LiveLab:I', 'libc:F', 'DEBUG:*',
                       timeout=30).stdout.decode('utf-8', 'replace')
-    series = sent_series(text)
-    after = series[-1][1] if series else 0
+    completed = list(re.finditer(rf'^\s*\d+\.\d+\s+{re.escape(pid)}\s+\d+ I LiveLab\s*: '
+                                 rf'stress done n={STRESS_RESTARTS}\s*$', text, re.M))
+    done = done and bool(completed)
+    post = text[completed[-1].end():] if done else ''
+    own_lines = re.findall(rf'^ *\d+\.\d+\s+{re.escape(pid)}\s+\d+ I LiveLab[^\n]*', post, re.M)
+    series = sent_series('\n'.join(own_lines))
+    before, after = (series[-2][1], series[-1][1]) if len(series) >= 2 else (0, 0)
     native = [f for f in fatal_lines(text) if f.startswith('NATIVE CRASH')]
     now_pid = (sh('pidof', es.APP_ID).strip().split() or [''])[0]
     got = stress_verdict(pid, now_pid, done, before, after, native)
     (logs / 'stress.json').write_text(json.dumps(dict(pid_same=now_pid == pid, done=done, video_before=before,
-                                                      video_after=after, failures=got), indent=1))
+                                                      video_after=after, post_stress_samples=len(series), failures=got), indent=1))
     print('stress: ' + json.dumps(dict(done=done, video=[before, after], failures=got)), file=sys.stderr)
     return got
 
