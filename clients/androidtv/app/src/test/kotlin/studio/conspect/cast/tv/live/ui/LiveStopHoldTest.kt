@@ -6,6 +6,7 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.widget.LinearLayout
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
@@ -18,12 +19,14 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowChoreographer
 import studio.conspect.cast.tv.live.service.LiveController
 import studio.conspect.cast.tv.live.service.LiveEvent
 import studio.conspect.cast.tv.live.service.LiveIntent
 import studio.conspect.cast.tv.live.service.LiveMode
 import studio.conspect.cast.tv.live.service.LiveService
 import studio.conspect.cast.tv.live.service.ReadinessProbe
+import java.time.Duration
 import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
@@ -48,13 +51,19 @@ class LiveStopHoldTest {
     fun landscapeHeightChangeWaitsForReleaseOrCompletion() = exerciseHold(true)
 
     private fun exerciseHold(changeHeight: Boolean) {
+        // By default each animation frame advances Robolectric's clock inline, so HoldButton's frame loop would
+        // finish the whole hold inside any idle. Deliver frames only as the test advances time.
+        ShadowChoreographer.setPaused(true)
+        ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
         val serviceLife = Robolectric.buildService(LiveService::class.java).create()
         val screenIntent = Intent(RuntimeEnvironment.getApplication(), LiveActivity::class.java)
             .putExtra(LiveActivity.EXTRA_INTERRUPTED, true) // Never open the pre-live camera in this test.
         val activityLife = Robolectric.buildActivity(LiveActivity::class.java, screenIntent).setup()
         val activity = activityLife.get()
         val main = shadowOf(Looper.getMainLooper())
-        main.idle()
+        // Layout passes, and messages queued behind them, need frames.
+        fun frames() = repeat(5) { main.idleFor(20, TimeUnit.MILLISECONDS) }
+        frames()
         ReadinessProbe.takeShownOnce(activity, "first_leave") // Keep pause cleanup independent of the education dialog.
         val service = serviceLife.get()
         val state = service.state()
@@ -67,7 +76,7 @@ class LiveStopHoldTest {
             .get(activity) as (LiveController) -> Unit
         try {
             service.observe(observer)
-            main.idle()
+            frames()
             val initialStop = checkNotNull(findStop(activity.findViewById(android.R.id.content)))
             assertTrue(initialStop.isAttachedToWindow)
 
@@ -77,6 +86,8 @@ class LiveStopHoldTest {
                 val slots = LiveActivity::class.java.getDeclaredField("slots").apply { isAccessible = true }.get(activity) as View
                 val height = (155 * activity.resources.displayMetrics.density).toInt()
                 val changed = if (slots.height == height) height * 2 else height
+                // Persist the height too: otherwise the next layout pass restores it and there is nothing to reflow.
+                slots.layoutParams = (slots.layoutParams as LinearLayout.LayoutParams).also { it.height = changed; it.weight = 0f }
                 slots.layout(slots.left, slots.top, slots.right, slots.top + changed)
             }
 
@@ -88,7 +99,7 @@ class LiveStopHoldTest {
                 val now = SystemClock.uptimeMillis()
                 val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 1f, 1f, 0)
                 try { initialStop.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
-                main.idle()
+                frames()
                 assertNotSame(initialStop, findStop(activity.findViewById(android.R.id.content)))
                 assertTrue((state.mode as? LiveMode.Running)?.live == true)
             }
