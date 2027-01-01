@@ -659,16 +659,24 @@ internal class MoqReturnPlayer(
                 } catch (_: Throwable) { null }
                 if (next != null) {
                     val ok = synchronized(lock) {
-                        if (current !== leg) false else { pending = next; pendingSinceMs = nowMs(); gate?.offer(next.id); true }
+                        if (current !== leg) false else {
+                            pending = next
+                            pendingSinceMs = nowMs()
+                            gate?.offer(next.id)
+                            // Forced promotion can close the old leg while the new one is still subscribing.
+                            next.jobs += scope.launch {
+                                try {
+                                    subscribe(next, initial = false)
+                                } catch (e: Throwable) {
+                                    trackEnded(next, classifyMoq(e))
+                                }
+                            }
+                            true
+                        }
                     }
                     if (!ok) { next.close(); return@launch }
-                    try {
-                        subscribe(next, initial = false)
-                    } catch (_: Throwable) {
-                        synchronized(lock) { dropPendingLocked(next) }
-                    }
-                    // Promotion closes the old leg and cancels this worker. A pending exit wakes the same worker,
-                    // even if a pump ended before subscribe returned; only this worker applies backoff and retries.
+                    // Promotion cancels this worker, not the new subscription. A pending exit wakes this worker;
+                    // only this worker applies backoff and retries.
                     if (synchronized(lock) { pending === next }) renewalLog += "attempt=$attempt waiting t=${nowMs()}"
                     next.renewalEnded.await()
                 }
