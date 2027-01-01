@@ -46,14 +46,8 @@ object SrtLibrary {
 
 /** The srtdroid socket as an [SrtLink]. */
 private class SocketLink(private val s: SrtSocket) : SrtLink {
-    private val messages = SrtMessages.of(s)
-    val sequence: Int get() = messages?.sequence ?: SrtLossGuard.UNKNOWN
-
     override fun recv(buf: ByteArray): Int = try {
-        if (messages == null) s.recv(buf, 0, buf.size) else messages.recv(buf).also {
-            if (it == 0) throw IOException("srt closed")
-            if (it < 0) throw SocketException()
-        }
+        s.recv(buf, 0, buf.size)
     } catch (e: SocketTimeoutException) {
         throw IOException("srt closed") // srtdroid maps a 0-byte receive (closed socket) to this
     } catch (e: SocketException) {
@@ -66,13 +60,33 @@ private class SocketLink(private val s: SrtSocket) : SrtLink {
     }
 }
 
+/** The same socket received from through [SrtMessages], with the same outcomes as [SocketLink]. */
+internal class SequencedLink(
+    private val messages: SrtMessages,
+    private val timedOut: () -> Boolean,
+    private val closeSocket: () -> Unit,
+) : SrtLink {
+    override fun recv(buf: ByteArray): Int {
+        val n = messages.receive(buf)
+        if (n > 0) return n
+        if (n == 0) throw IOException("srt closed")
+        if (timedOut()) throw SrtTimeout()
+        throw IOException("srt read failed")
+    }
+
+    override fun close() {
+        runCatching(closeSocket)
+    }
+}
+
 /**
  * Reads SRT payload (MPEG-TS) straight into the player's buffer: no queue of the app between libsrt and the
  * player (ADR-0114 "Receiver buffers"). The reader holds at most one message. libsrt has a 500 ms receive timeout,
  * so a silent peer never pins the loader thread: between timeouts the reader checks cancel and interruption, and
  * [close] closes the socket.
  *
- * Loss (a jump in the SRT packet sequence, or a continuity gap of the video packets) starts a discard-to-IDR in the
+ * Loss (a jump in the SRT packet sequence, or a continuity gap of the video packets; without sequences, see
+ * [SrtDropGuard]) starts a discard-to-IDR in the
  * [TsIdrFilter]: the connection and the one-time sid are kept, video is dropped until the next IDR access unit,
  * and [Events.onLoss] is told once per recovery.
  */
@@ -116,8 +130,14 @@ class SrtDataSource(
             throw IOException("srt connect failed: ${e.javaClass.simpleName}")
         }
         socket = s
-        val link = SocketLink(s)
-        reader = SrtReader(link, SrtLossGuard(link::sequence, events::onLoss)::process)
+        val messages = SrtSequenceAccess.app.open(s)
+        reader = if (messages != null) {
+            val link = SequencedLink(messages, { SrtError.lastError == ErrorType.ETIMEOUT }, s::close)
+            SrtReader(link, SrtLossGuard(messages::sequence, events::onLoss)::process)
+        } else {
+            val drops = { s.bistats(false, true).pktRcvDropTotal }
+            SrtReader(SocketLink(s), SrtDropGuard(drops, events::onLoss, android.os.SystemClock::elapsedRealtime)::process)
+        }
         transferStarted(dataSpec)
         return C.LENGTH_UNSET.toLong()
     }

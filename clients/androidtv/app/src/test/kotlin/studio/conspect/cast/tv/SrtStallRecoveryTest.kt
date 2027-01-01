@@ -15,14 +15,14 @@ class SrtStallRecoveryTest {
     private var losses = 0
 
     /** Delivers every message of [stream] but the ones [lost], numbered from [firstSeq]. */
-    private fun receive(lost: Set<Int>, firstSeq: Int = 100, known: Boolean = true): ByteArray {
+    private fun receive(lost: Set<Int>, firstSeq: Int = 100): ByteArray {
         losses = 0
         val left = ArrayDeque(stream.messages.indices.filter { it !in lost })
-        var sequence = SrtLossGuard.UNKNOWN
+        var sequence = -1
         val link = object : SrtLink {
             override fun recv(buf: ByteArray): Int {
                 val i = left.removeFirstOrNull() ?: throw IOException("end")
-                if (known) sequence = (firstSeq + i) and 0x7fffffff
+                sequence = (firstSeq + i) and 0x7fffffff
                 return stream.messages[i].also { it.copyInto(buf) }.size
             }
             override fun close() = Unit
@@ -73,14 +73,6 @@ class SrtStallRecoveryTest {
         val out = receive(emptySet(), firstSeq = 0x7fffffff - 5)
         assertEquals((0 until TsMessages.PICTURES - 1).toList(), stream.released(out).keys.toList())
         assertEquals(0, losses)
-    }
-
-    /** Without sequences the TS counter still finds the losses it can show, as before. */
-    @Test fun anUnknownSequenceFallsBackToTheCounter() {
-        assertEquals((0 until TsMessages.PICTURES - 1).toList(), stream.released(receive(emptySet(), known = false)).keys.toList())
-        assertEquals(0, losses)
-        assertEquals(null, stream.problem(receive(setOf(30), known = false)))
-        assertEquals(1, losses)
     }
 
     /** srtdroid keeps its handle private: an upgrade that renames it must fail here, not fall back in silence. */

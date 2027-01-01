@@ -88,6 +88,7 @@ dependencies {
     implementation(libs.androidx.browser)
 
     testImplementation(libs.junit)
+    testRuntimeOnly("net.java.dev.jna:jna:${libs.versions.jna.get()}@jar") // desktop natives for the JVM tests only
     testImplementation(libs.org.json)
     testImplementation(libs.robolectric)
     testImplementation(libs.kotlinx.coroutines.test)
