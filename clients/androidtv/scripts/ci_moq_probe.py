@@ -772,7 +772,7 @@ def bg_verdict(output: str, events, net_loss_s: int) -> dict:
 
 
 # Probe and real-ingest receiver lines (moq-ingest d20f5fac adds source=<id> after unix_ms).
-RECV_SECOND = re.compile(r'^RECV-SECOND unix_ms=(\d+)(?: source=\S+)? session=(\d+) video=(\d+) audio=(\d+)', re.M)
+RECV_SECOND = re.compile(r'^RECV-SECOND unix_ms=(\d+)(?: source=(\S+))? session=(\d+) video=(\d+) audio=(\d+)', re.M)
 
 
 RECV_SKIPS = re.compile(r'^RECV-SECOND unix_ms=(\d+)(?: source=\S+)? session=(\d+) .*?video_groups_skipped=(\d+) '
@@ -849,21 +849,51 @@ def median_offset(events: list[dict]) -> int:
     return offs[len(offs) // 2] if offs else 0
 
 
-def receiver_seconds(probe_text: str) -> dict[int, tuple[int, int]]:
+class ReceiverSeconds(dict):
+    """Bucket totals plus the original wall clocks and counts, grouped by (source, session)."""
+    def __init__(self):
+        super().__init__()
+        self.sessions: dict[tuple[str | None, str], list[tuple[int, int, int]]] = {}
+
+
+def receiver_seconds(probe_text: str) -> ReceiverSeconds:
     """Receiver-side media per wall-clock second (summed over sessions), from the probe's RECV-SECOND lines."""
-    out: dict[int, list[int]] = {}
+    out = ReceiverSeconds()
     for m in RECV_SECOND.finditer(probe_text):
-        sec = int(m.group(1)) // 1000
-        v = out.setdefault(sec, [0, 0])
-        v[0] += int(m.group(3)); v[1] += int(m.group(4))
-    return {k: (v[0], v[1]) for k, v in out.items()}
+        stamp, source, session, video, audio = m.groups()
+        ms, video, audio = int(stamp), int(video), int(audio)
+        out.sessions.setdefault((source, session), []).append((ms, video, audio))
+        sec = ms // 1000
+        v, a = out.get(sec, (0, 0))
+        out[sec] = (v + video, a + audio)
+    return out
+
+
+def receiver_jitter(seconds: dict[int, tuple[int, int]], fps: int = 30) -> dict[int, int]:
+    """An omitted label is not silence if adjacent same-session rows span at most 1.25 s and carry that media.
+
+    Return the omitted label and the elapsed milliseconds charged to the following row. Never move counts,
+    bridge an explicit bucket, or infer continuity from two different sources or sessions.
+    """
+    if not isinstance(seconds, ReceiverSeconds):
+        return {}
+    jitter = {}
+    for rows in seconds.sessions.values():
+        for (before, v0, a0), (after, v1, a1) in zip(rows, rows[1:]):
+            gap = after - before
+            missing = before // 1000 + 1
+            if (after // 1000 == missing + 1 and missing not in seconds and 1000 < gap <= 1250
+                    and v0 > 0 and a0 > 0 and v1 >= round(fps * gap / 1000) - 1
+                    and a1 >= round(AUDIO_NOMINAL * gap / 1000) - 1):
+                jitter[missing] = max(gap, jitter.get(missing, 0))
+    return jitter
 
 
 def event_gaps(seconds: dict[int, tuple[int, int]], events: list[dict], window_s: int = 60) -> list[dict]:
     """For each device event (with unix_ms): the longest run of seconds without video or without audio at the
     receiver within [event, next event or +window), and the seconds until both flowed again."""
     rows = []
-    times = sorted(seconds)
+    jitter = receiver_jitter(seconds)
     for i, ev in enumerate(events):
         start = ev['unix_ms'] // 1000
         end = events[i + 1]['unix_ms'] // 1000 if i + 1 < len(events) else start + window_s
@@ -871,6 +901,8 @@ def event_gaps(seconds: dict[int, tuple[int, int]], events: list[dict], window_s
         longest = run = 0
         recover = None
         for sec in range(start, end):
+            if sec in jitter:
+                continue  # no new evidence of recovery at this label; the adjacent real rows carry it
             v, a = seconds.get(sec, (0, 0))
             if v == 0 or a == 0:
                 run += 1; longest = max(longest, run)
@@ -878,25 +910,34 @@ def event_gaps(seconds: dict[int, tuple[int, int]], events: list[dict], window_s
                 if recover is None and run > 0:
                     recover = sec - start
                 run = 0
+        # The next cut can start exactly at the recovery deadline. Count positive boundary evidence for
+        # recovery only, not as another full rate bucket in this event.
+        if (run == end - start == RECV_RECOVER_S and (ev['event'] == 'network-on' or ev['event'].startswith('path-restored-'))
+                and min(seconds.get(end, (0, 0))) > 0):
+            recover, run = end - start, 0
         rows.append(dict(event=ev['event'], longest_gap_s=longest, recovered_after_s=recover if longest else 0,
-                         still_silent_at_end=run > 0, **event_rates(seconds, start, end)))
+                         still_silent_at_end=run > 0, **event_rates(seconds, start, end, jitter)))
     return rows
 
 
 AUDIO_NOMINAL = 48_000 / 1024  # AAC frames a second at 48 kHz
 
 
-def event_rates(seconds: dict[int, tuple[int, int]], start: int, end: int) -> dict:
+def event_rates(seconds: dict[int, tuple[int, int]], start: int, end: int, jitter=None) -> dict:
     """Stutter, not only silence: seconds below 80 % of the nominal rate in [start, end). Nominal video is the median
     of the 10 s before the event; audio is fixed at 48000/1024 a second. The rate itself is judged by require_full_rate."""
-    before = sorted(seconds.get(s, (0, 0))[0] for s in range(start - 10, start))
+    if jitter is None:
+        jitter = receiver_jitter(seconds)
+    before = sorted(seconds.get(s, (0, 0))[0] for s in range(start - 10, start) if s not in jitter)
     video_nominal = before[len(before) // 2] if before else 0
     low = []
     for sec in range(start, end):
+        if sec in jitter:
+            continue
         v, a = seconds.get(sec, (0, 0))
         if (video_nominal and v < 0.8 * video_nominal) or a < 0.8 * AUDIO_NOMINAL:
             low.append((sec - start, v, a))
-    worst = min(((sec - start,) + seconds.get(sec, (0, 0)) for sec in range(start, end)),
+    worst = min(((sec - start,) + seconds.get(sec, (0, 0)) for sec in range(start, end) if sec not in jitter),
                 key=lambda x: min(x[1] / video_nominal if video_nominal else 1, x[2] / AUDIO_NOMINAL), default=None)
     return dict(video_nominal=video_nominal,
                 video_low_s=sum(1 for _, v, _ in low if video_nominal and v < 0.8 * video_nominal),
@@ -2439,10 +2480,12 @@ def require_full_rate(seconds: dict[int, tuple[int, int]], events: list[dict], f
     instead of just the named events."""
     rows, bad = [], []
     windows = []
+    jitter = receiver_jitter(seconds, fps)
     if bounds is not None:
         # Host seconds. Only omit the bucket straddling a cut, the cut itself and bounded reacquisition.
         # Do not grant another three free seconds at every UI action. Keep the existing governor rebuild settle.
         start, stop = bounds
+        settle_until = start
         for i, e in enumerate(events):
             name = e['event']
             if name == 'network-off' or name.startswith('path-dead-'):
@@ -2456,15 +2499,17 @@ def require_full_rate(seconds: dict[int, tuple[int, int]], events: list[dict], f
             if i == 0 and start < min(at, stop):
                 windows.append(('startup', start, min(at, stop)))
             if name == 'network-on' or name.startswith('path-restored-'):
-                back = next((s for s in range(at + 1, min(end, at + RECV_RECOVER_S + 1))
+                back = next((s for s in range(at + 1, min(stop, end + 1, at + RECV_RECOVER_S + 1))
                              if min(seconds.get(s, (0, 0))) > 0), None)
                 if back is None:
                     bad.append(f'{name}: no full receiver second within {RECV_RECOVER_S}s')
                     continue
-                at = back + FULL_RATE_SETTLE_S
+                settle_until = back + FULL_RATE_SETTLE_S
             elif name in BG_FULL_RATE_EVENTS + SAVER_EVENTS:
                 at += FULL_RATE_SETTLE_S
-            windows.append((name, max(at, start), min(end, stop)))
+            if settle_until >= end and end < stop:
+                continue  # rate checks resume in the next noncut window after the same settle
+            windows.append((name, max(at, settle_until), min(end, stop)))
     for name in (names if bounds is None else ()):
         i = next((k for k, e in enumerate(events) if e['event'] == name and e.get('unix_ms')), None)
         if i is None:
@@ -2477,6 +2522,10 @@ def require_full_rate(seconds: dict[int, tuple[int, int]], events: list[dict], f
         if start is None:
             bad.append(f'{name}: not run, the frame rate was not checked')
             continue
+        if bounds is not None:
+            silent = [s for s in range(start, end) if s not in jitter and min(seconds.get(s, (0, 0))) <= 0]
+            if silent:
+                bad.append(f'{name}: missing or silent receiver seconds {silent[:5]}')
         video = [seconds[sec][0] for sec in range(start, end) if sec in seconds]
         if not video:
             bad.append(f'{name}: no receiver seconds, the frame rate was not checked')
@@ -2485,7 +2534,12 @@ def require_full_rate(seconds: dict[int, tuple[int, int]], events: list[dict], f
         low = sum(1 for v in video if v < 0.8 * fps)
         audio = [seconds[sec][1] for sec in range(start, end) if sec in seconds]
         audio_median = sorted(audio)[len(audio) // 2]
-        missing = max(0, fps * (end - start) - sum(video))
+        # Charge the adjacent rows for the observed interval, not two whole seconds. Frame totals are unchanged.
+        # If the skipped label ends this window, the next window owns the following row and its excess time.
+        expected_ms = sum(1000 if sec not in jitter else 0 for sec in range(start, end))
+        expected_ms += sum(gap - 1000 for s, gap in jitter.items() if start <= s + 1 < end)
+        expected = round(fps * expected_ms / 1000)
+        missing = max(0, expected - sum(video))
         uneven = sum(1 for k, v in enumerate(video) if v < 0.8 * fps and any(
             0 <= j < len(video) and v + video[j] >= 2 * fps - 1 for j in (k - 1, k + 1)))
         causes = rate_causes(app_log, start, end) if missing > FULL_RATE_MISSING_MAX or low else []
@@ -2496,7 +2550,7 @@ def require_full_rate(seconds: dict[int, tuple[int, int]], events: list[dict], f
             bad.append(f'{name}: video at {median} fps (median), {low} s below {int(0.8 * fps)} fps; '
                        f'the rate must stay {fps} (#1156){why}')
         if missing > FULL_RATE_MISSING_MAX:
-            bad.append(f'{name}: {missing} frames missing of {fps * (end - start)} over {end - start} s{why}')
+            bad.append(f'{name}: {missing} frames missing of {expected} over {expected_ms / 1000:g} s{why}')
         if audio_median < FULL_RATE_AUDIO_MIN:
             bad.append(f'{name}: sound at {audio_median} frames/s (median), under {FULL_RATE_AUDIO_MIN}: the broadcast '
                        f'must keep its sound')
@@ -3062,7 +3116,9 @@ def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv
     if restore and on is not None and after and not clock_problem(restore):
         start = restore['unix_ms'] // 1000 + 1
         end = (stamps[-1] - restore['offset_ms'] - restore['clock_error_ms']) // 1000
-        buckets = [(sec * 1000, min((recv_seconds or {}).get(sec, (0, 0))) > 0) for sec in range(start, end)]
+        jitter = receiver_jitter(recv_seconds or {})
+        buckets = [(sec * 1000, min((recv_seconds or {}).get(sec, (0, 0))) > 0) for sec in range(start, end)
+                   if not (sec < end - 1 and sec in jitter)]
     # Fewer than three observations (including a stray late bucket) never confirm recovery.
     receiver_back = sustained_recovery(buckets if sum(good for _, good in buckets) >= 3 else [],
                                        restore.get('unix_ms') if restore else None, 'receiver',

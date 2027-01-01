@@ -892,6 +892,18 @@ class CombinedTest(unittest.TestCase):
             lines[120] = lines[120].replace(field, '')
             self.assertFalse(mp.combined_verdict('\n'.join(lines), self.EVENTS, self.CLEAN, self.RECEIVER)['ok'], field)
 
+    def test_jitter_can_skip_a_receiver_label_without_interrupting_recovery(self):
+        def log(early=119_990, late=121_010, source='cam', session=1, video=31, extra=''):
+            rows = [f'RECV-SECOND unix_ms={s * 1000 + 500} source=cam session=1 video=30 audio=47'
+                    for s in self.RECEIVER if s not in (119, 120, 121)]
+            rows.extend((f'RECV-SECOND unix_ms={early} source=cam session=1 video=30 audio=47',
+                         f'RECV-SECOND unix_ms={late} source={source} session={session} video={video} audio=48', extra))
+            return mp.receiver_seconds('\n'.join(rows))
+        self.assertTrue(mp.combined_verdict(self.out(), self.EVENTS, self.CLEAN, log())['ok'])
+        for recv in (log(early=119_500), log(source='other'), log(session=2), log(video=1),
+                     log(extra='RECV-SECOND unix_ms=120500 source=cam session=1 video=0 audio=0')):
+            self.assertFalse(mp.combined_verdict(self.out(), self.EVENTS, self.CLEAN, recv)['ok'])
+
     def test_iso_span_must_cover_the_actual_take(self):
         for span in (None, 1_000_000, 147_999_999):
             iso = dict(self.CLEAN)
@@ -1994,6 +2006,41 @@ class Y4mToPngTest(unittest.TestCase):
 class FullRateTest(unittest.TestCase):
     """Owner rule (#1156): heat and battery steps never lower the frame rate; judged at the receiver."""
     base = 1_800_000_000
+
+    def test_rate_counts_only_elapsed_time_across_a_skipped_label(self):
+        stamps = [s * 1000 + 990 for s in range(101, 110)] + [111_010] + [s * 1000 + 10 for s in range(112, 120)]
+        events = [dict(event='lock', unix_ms=101_000)]
+        def check(video, late):
+            recv = mp.receiver_seconds('\n'.join(f'RECV-SECOND unix_ms={late if stamp == 111_010 else stamp} '
+                                                 f'source=cam session=1 video={video if stamp == 111_010 else 30} audio=47'
+                                                 for stamp in stamps))
+            return mp.require_full_rate(recv, events, bounds=(101, 120))[1]
+        self.assertEqual([], check(31, 111_010))
+        self.assertTrue(check(1, 111_010))
+        self.assertTrue(check(31, 111_600))
+        # A quiet second is direct evidence, even with enough surplus frames to erase a total-count deficit.
+        for row in ('RECV-SECOND unix_ms=110500 session=1 video=0 audio=0', ''):
+            text = '\n'.join(f'RECV-SECOND unix_ms={s * 1000} session=1 video={60 if s == 111 else 30} audio=47'
+                             for s in range(101, 120) if s != 110)
+            self.assertTrue(mp.require_full_rate(mp.receiver_seconds(text + '\n' + row), events, bounds=(101, 120))[1])
+        recv = mp.receiver_seconds('\n'.join(f'RECV-SECOND unix_ms={stamp} session=1 video=30 audio=47' for stamp in stamps))
+        row = mp.event_gaps(recv, events, window_s=19)[0]
+        self.assertEqual((0, 0, 0), (row['longest_gap_s'], row['video_low_s'], row['audio_low_s']))
+
+    def test_recovery_settle_can_cross_the_next_event(self):
+        events = [dict(event='path-restored-5', unix_ms=100_000), dict(event='home', unix_ms=130_000)]
+        for back in (127, 128, 129, 130):
+            recv = {s: (1 if s < back + 3 else 30, 47) for s in range(back, 150)}
+            rows, bad = mp.require_full_rate(recv, events, bounds=(100, 150))
+            self.assertEqual([], bad)
+            self.assertEqual([], mp.require_receiver(mp.event_gaps(recv, events, window_s=20)))
+            self.assertIn('home', [r['event'] for r in rows])
+            recv[140] = (1, 47)
+            self.assertTrue(mp.require_full_rate(recv, events, bounds=(100, 150))[1])
+        late = {s: (30, 47) for s in range(131, 150)}
+        self.assertTrue(mp.require_full_rate(late, events, bounds=(100, 150))[1])
+        self.assertTrue(mp.require_receiver(mp.event_gaps(late, events, window_s=20)))
+        self.assertTrue(mp.require_full_rate({130: (30, 47)}, events, bounds=(100, 150))[1])
 
     def test_entire_background_timeline_not_only_the_governor_steps(self):
         events = [dict(event=name, unix_ms=(self.base + t) * 1000 + 400, started_ms=(self.base + t) * 1000)
