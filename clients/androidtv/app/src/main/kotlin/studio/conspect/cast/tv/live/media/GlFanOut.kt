@@ -17,8 +17,8 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * The GL side of the camera fan-out (lead, #1070 GL outline A, corrections 1, 4, 7, 8). LiveRig uses it only when
- * asked (glPath); the YUV path stays the default until this one passes the emulator legs.
+ * Prototype GL camera fan-out (#1070 GL outline A, corrections 1, 4, 7, 8). LiveRig uses a YUV FrameSink.
+ * It has no GL switch. Verify the surface path on devices before connecting it to live capture.
  *
  * - Ingest thread (the share root): the camera writes into one SurfaceTexture (OES). Per frame, ingest waits on
  *   the slot's read fences (glWaitSync, GPU side), draws the OES frame with its transform into the slot's RGBA
