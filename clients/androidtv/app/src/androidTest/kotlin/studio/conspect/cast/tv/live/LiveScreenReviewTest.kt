@@ -66,11 +66,26 @@ class LiveScreenReviewTest {
                         val visible = labels.filter { fullyVisible(it) && fullyReadable(it) }.map { it.text.toString() }.toSet()
                         val actions = views.filter { fullyVisible(it) }.mapNotNull { it.contentDescription?.toString() }.toSet()
                         check(actions.containsAll(controls)) { "$name missing controls: ${controls - actions}" }
+                        model.buttons.singleOrNull { it.slot == Slot.RECORD_ISO && it.label == "ISO off" }?.let { iso ->
+                            check("${iso.spokenLabel}, unavailable" in actions) { "$name missing ISO accessibility reason" }
+                        }
                         val missing = (expected + visibleActions) - visible
                         check(missing.isEmpty()) { "$name missing visible text: $missing" }
                         if (scale == 2f && "ISO off" in visibleActions) {
                             val iso = labels.single { it.text.toString() == "ISO off" }
                             check(iso.textSize >= 16f * activity.resources.displayMetrics.density) { "$name ISO label did not enlarge" }
+                        }
+                        if (scale == 2f && name == "interrupted-preview") {
+                            val info = checkNotNull(model.info)
+                            val mic = labels.single { it.text.toString() == info.micLabel }
+                            val hint = labels.single { it.text.toString() == info.right }
+                            val meter = views.filterIsInstance<studio.conspect.cast.tv.live.ui.MeterView>().single()
+                            fun bounds(v: View) = android.graphics.Rect().apply {
+                                check(v.getGlobalVisibleRect(this)) { "$name missing mic status or connection hint" }
+                            }
+                            check(bounds(mic).bottom <= bounds(meter).top && bounds(meter).bottom <= bounds(hint).top) {
+                                "$name connection hint separates the mic from its meter"
+                            }
                         }
                         val overlays = listOfNotNull(expectedStudio, model.tally?.text, model.chip.text,
                             model.chip.pill, model.rec, model.noPicture, model.banner).map { text ->

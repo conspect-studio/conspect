@@ -212,7 +212,6 @@ internal object LiveLayout {
         "Hold to stop ISO" -> "Hold: stop ISO"
         "ISO needs the camera" -> "No camera"
         "Record ISO" -> "ISO"
-        "ISO unavailable while live" -> "ISO unavailable"
         "Stop ISO to go live" -> "Stop ISO"
         "Mic muted" -> "Muted"
         "Mic in call" -> "In call"

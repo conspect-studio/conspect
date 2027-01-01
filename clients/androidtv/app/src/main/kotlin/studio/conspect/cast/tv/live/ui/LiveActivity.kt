@@ -567,10 +567,11 @@ class LiveActivity : Activity() {
             // A 200 dp side panel cannot fit the mic, meter and ISO-only badge together.
             // Keep the badge independent of the meter row, which disappears at normal scale.
             micLine.removeView(isoOnly)
-            bottom.addView(isoOnly, 1, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            // Keep the enlarged mic label and its meter adjacent, before either status message.
+            bottom.addView(isoOnly, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             (meter.layoutParams as LinearLayout.LayoutParams).width = dp(64)
             infoRight.gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            bottom.addView(infoRight, 2, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            bottom.addView(infoRight, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             bottom.addView(slots, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
             slots.addOnLayoutChangeListener { _, _, t, _, b, _, ot, _, ob -> if (b - t != ob - ot) root.post { render() } }
         } else {
@@ -926,7 +927,7 @@ class LiveActivity : Activity() {
         } else LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
             isClickable = b.enabled; isFocusable = b.enabled; isEnabled = b.enabled
-            contentDescription = b.label + if (!b.enabled) ", unavailable" else ""
+            contentDescription = b.spokenLabel + if (!b.enabled) ", unavailable" else ""
             val fill = when { b.primary && b.enabled -> BLUE; b.primary -> CONTROL; b.amber -> 0x33ffc05b; else -> CONTROL }
             val ring = when { b.primary && b.enabled -> BLUE; !b.enabled -> CONTROL_LINE; b.amber -> AMBER; b.active -> WHITE; else -> CONTROL_LINE }
             val normal = outline(fill, ring, 48, if (b.active || b.amber) 3 else 2)

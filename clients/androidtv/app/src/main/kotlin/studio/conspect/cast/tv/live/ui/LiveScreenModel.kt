@@ -89,7 +89,8 @@ internal data class Chip(val text: String, val style: ChipStyle, val pill: Strin
 internal enum class Slot { RECORD_ISO, STOP_ISO, MIC, GO_LIVE, STOP_LIVE, RETURN, SWITCH }
 
 internal data class Button(val slot: Slot, val label: String, val enabled: Boolean = true, val hold: Boolean = false,
-    val amber: Boolean = false, val icon: Icon? = null, val active: Boolean = false, val primary: Boolean = false)
+    val amber: Boolean = false, val icon: Icon? = null, val active: Boolean = false, val primary: Boolean = false,
+    val spokenLabel: String = label)
 
 internal data class Screen(
     val chip: Chip,
@@ -192,6 +193,7 @@ internal object LiveScreenModel {
             "Mic stopped: " + f.micStopped.replaceFirstChar { it.lowercase() } else null
         val n = toCheck(f.readiness)
         val readiness = if (f.phase == LivePhase.IDLE && n > 0) "$n to check" else null
+        val lowSpace = !f.iso && !f.isoWanted && f.isoProblem == "Not enough free space for the ISO"
         val banner = when {
             f.phase == LivePhase.IDLE && f.ended == EndReason.OPERATOR -> "Live ended: the studio ended your session."
             f.phase == LivePhase.IDLE && f.ended == EndReason.TAKEN_OVER -> "Live ended: another device took over this source."
@@ -199,8 +201,7 @@ internal object LiveScreenModel {
             f.phase != LivePhase.IDLE && f.personHold != null -> studio.conspect.cast.tv.live.session.PersonWords.line(f.personHold, f.isoWanted)
             f.phase != LivePhase.IDLE && f.otherDevice -> studio.conspect.cast.tv.live.session.PersonWords.OTHER_DEVICE
             f.phase != LivePhase.IDLE && f.refusal != null -> f.refusal
-            !f.iso && !f.isoWanted && f.isoProblem == "Not enough free space for the ISO" ->
-                "ISO not recording · not enough free space"
+            lowSpace -> "ISO not recording · not enough free space"
             f.isoProblem != null -> f.isoProblem
             f.isoWanted && !f.iso -> "ISO recording not confirmed"
             cameraStopNote != null || micStopNote != null -> listOfNotNull(cameraStopNote, micStopNote).joinToString(" · ")
@@ -218,11 +219,13 @@ internal object LiveScreenModel {
         val micOff = !f.micWanted || micMuted || f.inCall || micStopNote != null
         val buttons = listOf(
             if (f.isoWanted) Button(Slot.STOP_ISO, "Hold to stop ISO", hold = true, icon = Icon.STOP)
+            else if (live) Button(Slot.RECORD_ISO, "ISO off", enabled = false, icon = Icon.RECORD,
+                spokenLabel = if (lowSpace) "ISO off · not enough free space · cannot start while live"
+                    else "ISO off · cannot start while live")
             else Button(Slot.RECORD_ISO, when {
-                live -> "ISO unavailable while live"
                 cameraOk -> "Record ISO"
                 else -> "ISO needs the camera"
-            }, enabled = !live && cameraOk, icon = Icon.RECORD),
+            }, enabled = cameraOk, icon = Icon.RECORD),
             Button(Slot.MIC, when {
                 !f.micWanted -> "Mic off"
                 f.inCall -> "Mic in call"
