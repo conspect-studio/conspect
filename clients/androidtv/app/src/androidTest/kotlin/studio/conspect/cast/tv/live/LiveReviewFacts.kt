@@ -1,5 +1,6 @@
 package studio.conspect.cast.tv.live
 
+import studio.conspect.cast.tv.live.service.BatteryWarning
 import studio.conspect.cast.tv.live.service.LiveIntent
 import studio.conspect.cast.tv.live.ui.LivePhase
 import studio.conspect.cast.tv.live.ui.ScreenFacts
@@ -15,8 +16,9 @@ internal fun liveReviewFacts(fontScale: Float): Map<String, ScreenFacts> {
     val live = idle.copy(phase = LivePhase.SENDING, sinceMs = 1_000, nowMs = 13_000)
     return linkedMapOf(
         "iso-only-muted" to live.copy(muted = true, iso = true, isoWanted = true),
-        "battery" to live.copy(batteryWarning = "Battery 10 % · plug in to keep sending"),
-        "sound-lost" to live.copy(micStopped = "no mic samples"),
+        "battery" to live.copy(batteryWarning = BatteryWarning.screenText(10)),
+        "sound-lost" to live.copy(micStopped = "no sound from the microphone"),
+        "sign-in-needed" to live.copy(phase = LivePhase.NOT_SENDING, signInNeeded = true),
         "retry-stall" to live.copy(phase = LivePhase.NOT_SENDING, isoWanted = true),
         "interrupted-preview" to idle.copy(interruptionPreview = true),
         "studio-identity" to live,

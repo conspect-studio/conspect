@@ -25,8 +25,9 @@ internal fun verifyLiveReviewState(name: String, facts: ScreenFacts) {
         "battery" -> check(screen.banner != null && screen.banner == facts.batteryWarning)
         "sound-lost" -> {
             check(!facts.muted && screen.chip.text == "Sending camera · mic stopped")
-            check(screen.banner == "Mic stopped: no mic samples")
+            check(screen.banner == "Mic stopped: no sound from the microphone")
         }
+        "sign-in-needed" -> check(screen.chip.text == "Sign in to resume live")
         "retry-stall" -> {
             check(screen.chip.text == "Not sending · still trying" && hasStop(Slot.STOP_ISO))
             check(screen.banner == "ISO recording not confirmed")

@@ -9,7 +9,7 @@ import java.io.File
 internal class LiveReviewShots(private val instrumentation: Instrumentation, arguments: Bundle) {
     private val directory: File
     private val states = setOf(
-        "iso-only-muted", "battery", "sound-lost", "retry-stall", "interrupted-preview",
+        "iso-only-muted", "battery", "sound-lost", "sign-in-needed", "retry-stall", "interrupted-preview",
         "studio-identity", "iso-storage-failure",
     )
 
