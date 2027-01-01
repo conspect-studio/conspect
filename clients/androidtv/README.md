@@ -247,13 +247,14 @@ been reviewed.
 
 #### Playback and track menu (#848): Android-local, not Cast sender proof
 
-After `01`–`04`, `ci_capture.py` reinstalls the debug pair and runs `PlaybackCaptureInstrumentedTest` (never part of the
+After `01`–`04`, `ci_capture.py` keeps the same non-debug release APK and installs a companion test APK with the same
+ephemeral test-only signer. It runs `PlaybackCaptureInstrumentedTest` (never part of the
 smoke's `-e class`, so the smoke still expects 2 tests). The test starts the real `MainActivity` and its real `PlaybackSession`
 HLS path against `scripts/playback_fixture.py`, which serves `scripts/fixtures/hls` (an ffmpeg test pattern and two sine tones:
 1 video, 2 audio eng/spa, 2 WebVTT; regenerate with `scripts/make-hls-fixture.sh`, digests in `fixture-manifest.json`) from the
-runner's loopback through `adb reverse`. The fixture's ladder answer is 404, so the app plays HLS. Reaching the player
-needs a hand-off the Cast LOAD would otherwise give (test reflection on the activity's session, a `ParsedLoad` over cleartext
-`127.0.0.1`), allowed only by `app/src/debug` (a debug-only network security config). No `main` source or release manifest changed.
+runner's loopback through `adb reverse`. The fixture's ladder answer is 404, so the app plays HLS. The test uses the real
+HTTPS LOAD parser and hands the result to the activity's session. The fixture certificate is trusted only in the test
+process and only for the capture duration. The release manifest and device trust store are unchanged.
 
 `05-playback` is taken after the player reports a position and rendered-frame count that advanced and two screencaps 2 s apart
 differ. `06-track-menu` follows a real `adb shell input keyevent KEYCODE_MENU` and shows the app's own dialog (#849): AUDIO and SUBTITLES
@@ -263,9 +264,9 @@ focus ring on the D-pad row. Rows are found by content description (`<Group>: <l
 frames to advance by fresh samples; `08-track-menu-reopened-spanish` reopens the menu and shows Spanish selected. The host then
 sets font scale 1.3 and the test restarts the activity and plays again (position and frames gated again); `09-track-menu-font-1.3`
 and `10-track-menu-font-1.3-last-row` (D-pad DOWN to the terminal row, fully inside the scroll area, no "more below" footer)
-follow. The activity stays open between phases until the host touches a test-only acknowledgement file (120 s bound each). `provenance.json` records the feed digests, request counts, key events and these
-limits. They are the debuggable debug APK, not the release configuration of `01`–`04`; the Cast sender, the https LOAD check,
-the engine ladder, SRT and Play services are not exercised. Subtitle rendering is not shown (the app never selects a text track
+follow. The activity stays open between phases until the host acknowledges through the test feed (120 s bound each).
+`provenance.json` records the installed APK digests, feed digests, request counts, key events and limits. The Cast sender,
+normal device certificate trust, engine ladder, SRT and Play services are not exercised. Subtitle rendering is not shown (the app never selects a text track
 by default, and the dialog only lists them).
 
 ### Tests

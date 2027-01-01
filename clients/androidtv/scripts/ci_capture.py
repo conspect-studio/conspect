@@ -76,14 +76,14 @@ PLAYBACK_PHASE_DEADLINE = 240
 # Subtitles: Off and one per text group); the focus ring is the node's `focused` attribute, separate from "selected".
 ROW_DESC = re.compile(r"(Audio|Subtitles): (.+), (selected|not selected)")
 UNREACHED = [
-    "Cast sender: no sender, no Cast LOAD, no https LOAD check, no Play services. The 05-07 captures start the app's own "
+    "Cast sender: no sender, no Cast LOAD callback or Play services. The 05-10 captures start the app's own "
     "HLS playback path through an instrumentation hand-off (PlaybackCaptureInstrumentedTest), so they are NOT end-to-end "
     "Cast sender proof.",
     "Conspect engine: the feed is scripts/playback_fixture.py serving scripts/fixtures/hls (synthetic ffmpeg test "
     "pattern and tones). The engine's ladder, SRT rung and its audio slot names are not exercised; the app falls to HLS "
     "on the fixture's 404 ladder answer.",
-    "Release build: 05-07 are the debuggable debug APK (debug-only loopback cleartext network config), not the "
-    "release-configuration APK of 01-04.",
+    "TLS: playback uses the instrumentation process's temporary loopback certificate trust, not production trust. "
+    "The target APK is the non-debug release configuration, not Play signed.",
 ]
 
 
@@ -520,13 +520,14 @@ def capture_player(device: Device, out: pathlib.Path, name: str, how: str, hiera
 class Instrument:
     """`am instrument` streamed line by line, so the host can act between the test's phases."""
 
-    def __init__(self, device: Device, port: int, token: str) -> None:
+    def __init__(self, device: Device, port: int, token: str, certificate: str) -> None:
         # The token of the local synthetic feed is on this command line only; no log or artifact records the command.
         self.lines: list[str] = []
         self.queue: queue.Queue = queue.Queue()
         self.proc = subprocess.Popen(
             [str(device.adb), "-s", SERIAL, "shell", "am", "instrument", "-w", "-r",
              "-e", "class", PLAYBACK_TEST_CLASS, "-e", "feedPort", str(port), "-e", "feedToken", token,
+             "-e", "feedCertificate", certificate,
              f"{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         threading.Thread(target=self._pump, daemon=True).start()
@@ -567,16 +568,13 @@ class Instrument:
             self.proc.kill()
 
 
-ACK_PATH = "files/capture-ack"
-
-
-def acknowledge_capture(device: Device) -> None:
-    """Touch the test's acknowledgement file in the debug target app's files dir (the test creates the directory).
-
-    One plain argv with no shell syntax: `adb shell` joins its arguments into one remote command line, so a quoted
-    `sh -c` payload would lose its quotes. A non-zero remote exit is a failure (Device.shell checks it).
-    """
-    device.shell("run-as", es.APP_ID, "touch", ACK_PATH)
+def playback_diagnostics(lines: list[str], token: str, certificate: str) -> str:
+    # Redact before truncation, so a fragment of a credential never reaches the artifact.
+    content = "".join(lines[-100:])
+    for secret in (token, certificate):
+        if secret:
+            content = content.replace(secret, "<redacted>")
+    return content[-16_384:]
 
 
 def settled_focus(sequence: list[str], rows: int) -> str:
@@ -625,22 +623,24 @@ def traverse_down(device: Device, rows: int) -> list[str]:
     return sequence
 
 
-def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run_feed=pf.Feed) -> dict:
-    """Play the synthetic feed in the real activity, open the track menu with real TV keys, switch audio.
-
-    Needs the debug pair (instrumentation runs only against a debuggable app), so the release APK is replaced first.
-    """
-    feed = run_feed().start()
+def playback_captures(device: Device, out: pathlib.Path, test_apk: pathlib.Path,
+                      target_sha256: str, tls_dir: pathlib.Path, logs: pathlib.Path) -> dict:
+    """Capture playback without replacing the verified non-debug release app."""
+    tls_dir.mkdir(mode=0o700)
+    feed = pf.Feed(tls_dir=tls_dir).start()
+    certificate = feed.certificate_der_b64
     instrument = None
     try:
-        for package in (es.TEST_APP_ID, es.APP_ID):
-            device.raw("uninstall", package)
-        for name in (es.APP_APK, es.TEST_APK):
-            if b"Success" not in device.checked("install", "-r", str(apks / name), timeout=es.INSTALL_TIMEOUT):
-                raise fail(f"install of {name} did not report Success")
+        verify_installed_apk(device, es.APP_ID, target_sha256)
+        test_sha256 = hashlib.sha256(test_apk.read_bytes()).hexdigest()
+        if b"Success" not in device.checked("install", "-t", str(test_apk), timeout=es.INSTALL_TIMEOUT):
+            raise fail("install of the release companion test APK did not report Success")
+        verify_installed_apk(device, es.TEST_APP_ID, test_sha256)
         device.checked("reverse", f"tcp:{feed.port}", f"tcp:{feed.port}")
         set_font_scale(device, FONT_SCALES[0])  # the idle captures leave 1.3 set: reset before the first playback
-        instrument = Instrument(device, feed.port, feed.token)
+        if not certificate:
+            raise fail("fixture did not produce a TLS certificate")
+        instrument = Instrument(device, feed.port, feed.token, certificate)
         playing = instrument.wait_phase("playing")
         if float(playing["font_scale"]) != float(FONT_SCALES[0]):
             raise fail(f"activity effective font scale is {playing['font_scale']}, expected {FONT_SCALES[0]}")
@@ -689,7 +689,7 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
                                     position_ms_at_switch=int(switched["position_ms_at_switch"]),
                                     frames=[int(switched["frames_at_switch"]), int(switched["frames"])],
                                     ring_observed_before_pick=before_pick))
-        acknowledge_capture(device)  # the test goes on to wait for the reopened menu
+        feed.acknowledge(1)  # the test goes on to wait for the reopened menu
 
         device.shell("input", "keyevent", "KEYCODE_MENU")
         instrument.wait_phase("menu-reopened", 60)
@@ -703,7 +703,7 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
         instrument.wait_phase("menu-closed", 60)
         set_font_scale(device, FONT_SCALES[1])
         feed.long_subtitles = True  # test-only controlled data: more subtitle renditions, Spanish still last (see playback_fixture)
-        acknowledge_capture(device)  # the test restarts the activity (the font change recreates it) and plays again
+        feed.acknowledge(2)  # the test restarts the activity (the font change recreates it) and plays again
         enlarged = instrument.wait_phase("playing-enlarged", PLAYBACK_PHASE_DEADLINE)
         if not (int(enlarged["position_ms_2"]) - int(enlarged["position_ms_1"]) >= 2000
                 and int(enlarged["frames_2"]) > int(enlarged["frames_1"])):
@@ -724,7 +724,7 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
                                     rows=menu_rows(big), ring=ring_rows(big), font_scale=FONT_SCALES[1],
                                     footer_before_scroll={k: opened[k] for k in ("footer_visible", "footer_text", "rows", "rows_hidden_partly", "rows_hidden_fully")}))
         sequence = traverse_down(device, int(opened["rows"]))
-        acknowledge_capture(device)  # the test now measures the exact final Spanish subtitle row
+        feed.acknowledge(3)  # the test now measures the exact final Spanish subtitle row
         fit = instrument.wait_phase("last-row", 60)
         problem = row_fit_problem(fit) or footer_problem(fit, overflowing=False)
         if problem:
@@ -740,20 +740,28 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
                                                                  "footer_text", "rows", "rows_hidden_partly",
                                                                  "rows_hidden_fully")}))
         device.shell("input", "keyevent", "KEYCODE_BACK")
-        acknowledge_capture(device)  # lets the test, and the activity, finish
+        feed.acknowledge(4)  # lets the test, and the activity, finish
         instrument.finish()
+        verify_installed_apk(device, es.APP_ID, target_sha256)
         return {
             "kind": "Android-local controlled input; NOT end-to-end Cast sender proof",
-            "build": "debug APK (debuggable) with debug-only loopback cleartext network config; see smoke.apk_sha256",
+            "build": "non-debug release target; same APK as idle captures",
+            "target_sha256": target_sha256,
+            "test_apk_sha256": test_sha256,
             "input": "adb shell input keyevent KEYCODE_MENU, KEYCODE_DPAD_DOWN, KEYCODE_DPAD_CENTER, KEYCODE_BACK on the emulator",
             "feed": "scripts/fixtures/hls: ffmpeg lavfi test pattern and tones, 1 video, 2 audio (eng, spa), 2 WebVTT; the "
                     "enlarged-text stage adds 5 test-only copies of the English subtitle playlist (playback_fixture.EXTRA_SUBTITLES) "
                     "to overflow the menu, Spanish staying last; "
-                    "served from the runner's loopback through adb reverse; token random per run, never recorded",
+                    "served over TLS through adb reverse; token random per run, never recorded",
             "feed_file_sha256": feed.digests(),
             "feed_requests": dict(sorted(feed.counts.items())),
             "screenshots": shots,
         }
+    except Exception:
+        if instrument is not None:
+            (logs / "playback-instrumentation.log").write_text(
+                playback_diagnostics(instrument.lines, feed.token, certificate or ""))
+        raise
     finally:
         if instrument is not None:
             instrument.kill()
@@ -779,7 +787,15 @@ def release_identity(badging: str) -> dict:
     return {"version_code": match.group(2), "version_name": match.group(3)}
 
 
-def sign_release(sdk: pathlib.Path, work: pathlib.Path) -> tuple[pathlib.Path, dict]:
+def single_signer(output: str) -> str:
+    signers = re.findall(r"^Signer #\d+ certificate SHA-256 digest: ([0-9a-f]{64})$", output, re.M)
+    if len(signers) != 1:
+        raise fail("expected exactly one verified APK signer certificate")
+    return signers[0]
+
+
+def sign_release(sdk: pathlib.Path, work: pathlib.Path,
+                 companion: pathlib.Path | None = None) -> tuple[pathlib.Path, dict]:
     """Sign the unsigned release APK with a key generated here and deleted before returning. No Play key."""
     tools = sdk / "build-tools" / BUILD_TOOLS
     if not RELEASE_APK.is_file():
@@ -794,16 +810,20 @@ def sign_release(sdk: pathlib.Path, work: pathlib.Path) -> tuple[pathlib.Path, d
              "-storepass:env", "CI_CAPTURE_PASS", env=env)
         tool(str(tools / "apksigner"), "sign", "--ks", str(keystore), "--ks-pass", "env:CI_CAPTURE_PASS",
              "--out", str(signed), str(RELEASE_APK), env=env)
+        if companion is not None:
+            tool(str(tools / "apksigner"), "sign", "--ks", str(keystore), "--ks-pass", "env:CI_CAPTURE_PASS",
+                 "--out", str(work / "androidTest-testsigned.apk"), str(companion), env=env)
     finally:
         keystore.unlink(missing_ok=True)
     certs = tool(str(tools / "apksigner"), "verify", "--print-certs", str(signed))
-    cert = re.search(r"certificate SHA-256 digest: ([0-9a-f]{64})", certs)
-    if not cert:
-        raise fail("apksigner reported no signer certificate")
+    cert = single_signer(certs)
+    if companion is not None and single_signer(tool(str(tools / "apksigner"), "verify", "--print-certs",
+                                                    str(work / "androidTest-testsigned.apk"))) != cert:
+        raise fail("companion APK signer does not match the release target")
     return signed, identity | {
         "variant": "release", "debuggable": False,
         "signer": "ephemeral test-only key generated for this run; NOT the Play upload or app signing key",
-        "play_build": False, "test_certificate_sha256": cert.group(1),
+        "play_build": False, "test_certificate_sha256": cert,
         "unsigned_apk_sha256": hashlib.sha256(RELEASE_APK.read_bytes()).hexdigest(),
         "signed_apk_sha256": hashlib.sha256(signed.read_bytes()).hexdigest(),
     }
@@ -816,12 +836,16 @@ def install_release(device: Device, signed: pathlib.Path, expected_sha256: str) 
             raise fail(f"uninstall of {package} did not report Success")
     if b"Success" not in device.checked("install", str(signed), timeout=es.INSTALL_TIMEOUT):
         raise fail("install of the release APK did not report Success")
-    paths = device.shell("pm", "path", es.APP_ID).splitlines()
+    verify_installed_apk(device, es.APP_ID, expected_sha256)
+
+
+def verify_installed_apk(device: Device, package: str, expected_sha256: str) -> None:
+    paths = device.shell("pm", "path", package).splitlines()
     if len(paths) != 1 or not paths[0].startswith("package:"):
         raise fail(f"unexpected installed package paths {paths}")
     installed = device.shell("sha256sum", paths[0].removeprefix("package:")).split()
     if installed[:1] != [expected_sha256]:
-        raise fail("installed APK is not the signed release APK")
+        raise fail(f"installed APK for {package} differs from its verified input")
 
 
 def properties(path: pathlib.Path) -> dict[str, str]:
@@ -864,7 +888,12 @@ def require_attested(record: dict, staged: pathlib.Path) -> None:
     shots = record["screenshots"]
     if [shot["file"] for shot in shots] != [f"{name}.png" for name in SHOTS]:
         raise fail("screenshot set is incomplete")
-    playback = record["playback"]["screenshots"]
+    release, playback = record["captured_build"], record["playback"]
+    if (release["variant"] != "release" or release["debuggable"] is not False
+            or release["signed_apk_sha256"] != playback["target_sha256"]
+            or not all(re.fullmatch(r"[0-9a-f]{64}", playback[k]) for k in ("target_sha256", "test_apk_sha256"))):
+        raise fail("playback target identity does not match the non-debug release build")
+    playback = playback["screenshots"]
     if [shot["file"] for shot in playback] != [f"{name}.png" for name in PLAYBACK_SHOTS]:
         raise fail("playback screenshot set is incomplete")
     for shot in shots + playback:
@@ -902,7 +931,9 @@ def collect(head: str, work: pathlib.Path, staged: pathlib.Path, logs: pathlib.P
     """Own the emulator for one smoke and capture run; screenshots go to `staged`, diagnostics to `logs`."""
     sdk = pathlib.Path(os.environ["ANDROID_HOME"])
     image = properties(sdk.joinpath(*IMAGE.split(";")) / "source.properties")
-    signed, release = sign_release(sdk, work)
+    apks = work / "apks"
+    es.pack(apks)
+    signed, release = sign_release(sdk, work, apks / es.TEST_APK)
     os.environ["ANDROID_AVD_HOME"] = str(work / "avd")
     (work / "avd").mkdir()
     avdmanager = sdk / "cmdline-tools" / "latest" / "bin" / "avdmanager"
@@ -921,8 +952,6 @@ def collect(head: str, work: pathlib.Path, staged: pathlib.Path, logs: pathlib.P
                 stdout=emulator_log, stderr=subprocess.STDOUT, start_new_session=True)
             wait_for_boot(device, emulator)
             log("boot completed")
-            apks = work / "apks"
-            es.pack(apks)
             smoke = subprocess.run(
                 [sys.executable, str(es.ROOT / "scripts/emulator_smoke.py"), "smoke", str(apks),
                  "--serial", SERIAL, "--avd", AVD],
@@ -933,7 +962,8 @@ def collect(head: str, work: pathlib.Path, staged: pathlib.Path, logs: pathlib.P
                 raise fail("emulator_smoke.py failed (see smoke.log)")
             install_release(device, signed, release["signed_apk_sha256"])
             idle_shots = captures(device, staged)
-            playback = playback_captures(device, staged, apks)
+            playback = playback_captures(device, staged, work / "androidTest-testsigned.apk",
+                                         release["signed_apk_sha256"], work / "fixture-tls", logs)
             return {
                 "head_sha": head, "run_url": os.environ.get("RUN_URL", ""),
                 "captured_build": release,

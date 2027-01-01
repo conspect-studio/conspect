@@ -4,14 +4,22 @@ Serves scripts/fixtures/hls (made by make-hls-fixture.sh from ffmpeg test genera
 media) on 127.0.0.1 under the Cast token route `/cast/<token>/<file>` the app's HLS path expects. The ladder answers
 404 (no engine), reports answer 204. It is an Android-local feed, NOT a Conspect engine and NOT a Cast sender.
 Every file is checked against fixture-manifest.json before serving; anything else is a 404.
+
+`Feed(tls_dir=...)` serves the same routes over HTTPS with a certificate made for this feed alone, and lets the host
+acknowledge capture steps that the instrumentation polls. The client must trust that one certificate itself.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import pathlib
 import re
 import secrets
+import socket
+import ssl
+import subprocess
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -22,6 +30,10 @@ TYPES = {".m3u8": "application/vnd.apple.mpegurl", ".ts": "video/mp2t", ".vtt": 
 ROUTE = re.compile(r"/cast/([A-Za-z0-9_-]{43})/([A-Za-z0-9_.-]{1,64})")
 POST_ROUTES = ("ladder", "report")
 MAX_POST_BODY = 65536
+ACK_ROUTE = re.compile(r"ack-([1-4])")
+ACK_STEPS = 4
+HANDSHAKE_TIMEOUT = 10.0  # seconds for the whole handshake
+REQUEST_TIMEOUT = 30.0  # seconds for each read or write after it
 # Counter keys are this fixed set: nothing a client sends (path, query, token, header, body) becomes a key.
 COUNTER_KEYS = ("m3u8", "ts", "vtt", "post_ladder", "post_report", "not_found", "bad_request")
 
@@ -65,15 +77,73 @@ def long_master(files: dict[str, bytes]) -> tuple[bytes, dict[str, bytes]]:
     return ("\n".join(lines) + "\n").encode(), extra
 
 
+CERT_CONFIG = """[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = Conspect test feed
+[ext]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth
+subjectKeyIdentifier = hash
+subjectAltName = IP:127.0.0.1
+"""
+
+
+def loopback_tls(tls_dir: pathlib.Path) -> tuple[ssl.SSLContext, str]:
+    """(server context, base64 DER certificate) for 127.0.0.1, valid for one day.
+
+    The key is on disk only while it is loaded, in a private (0700) directory that is removed on success and failure.
+    """
+    try:
+        with tempfile.TemporaryDirectory(prefix="feed-tls-", dir=tls_dir) as private:
+            config, key, cert = (pathlib.Path(private) / name for name in ("req.cnf", "key.pem", "cert.pem"))
+            config.write_text(CERT_CONFIG)
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                            "-nodes", "-sha256", "-days", "1", "-config", str(config), "-keyout", str(key),
+                            "-out", str(cert)], stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=True)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(cert, key)
+            der = ssl.PEM_cert_to_DER_cert(cert.read_text())
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise FixtureError(f"cannot make the feed certificate: {type(exc).__name__}") from None
+    return context, base64.b64encode(der).decode("ascii")
+
+
+class TlsServer(ThreadingHTTPServer):
+    """Handshakes in each connection's own thread, so a silent or untrusting client never holds up another one."""
+
+    def __init__(self, address, handler, context: ssl.SSLContext) -> None:
+        self.context = context
+        super().__init__(address, handler)
+
+    def finish_request(self, request, client_address) -> None:
+        try:
+            request.settimeout(HANDSHAKE_TIMEOUT)
+            with self.context.wrap_socket(request, server_side=True, do_handshake_on_connect=False) as tls:
+                tls.do_handshake()  # the socket timeout bounds the whole handshake, not each read
+                tls.settimeout(REQUEST_TIMEOUT)
+                self.RequestHandlerClass(tls, client_address, self)
+                tls.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass  # refused trust, plain HTTP, timeout or disconnect: this connection only
+
+
 class Feed:
     """A running feed. `counts` maps a request kind to a count; the token is never logged or recorded."""
 
-    def __init__(self, files: dict[str, bytes] | None = None) -> None:
+    def __init__(self, files: dict[str, bytes] | None = None, *, tls_dir: pathlib.Path | None = None) -> None:
         self.files = files if files is not None else verified_fixture()
         self.token = secrets.token_urlsafe(32)  # 43 base64url characters, as the app's LOAD check requires
         self.counts: dict[str, int] = {}
         self.long_subtitles = False  # test-only: serve the longer subtitle list (see EXTRA_SUBTITLES)
         self._lock = threading.Lock()
+        self._acknowledged = 0
+        context, self.certificate_der_b64 = (None, None) if tls_dir is None else loopback_tls(tls_dir)
+        self._tls = context is not None
         feed = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -97,6 +167,8 @@ class Feed:
             def do_GET(self) -> None:
                 route = self._route()
                 name = route[0] if route else ""
+                if feed._tls and (step := ACK_ROUTE.fullmatch(name)):
+                    return self._answer(204 if feed.acknowledged(int(step.group(1))) else 404)  # polled: not counted
                 served = feed.files
                 if feed.long_subtitles and "master.m3u8" in feed.files:
                     master, extra = long_master(feed.files)
@@ -122,7 +194,8 @@ class Feed:
                 feed.count(f"post_{name}")
                 self._answer(204 if name == "report" else 404)
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        address = ("127.0.0.1", 0)
+        self.server = ThreadingHTTPServer(address, Handler) if context is None else TlsServer(address, Handler, context)
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
@@ -131,6 +204,19 @@ class Feed:
             raise ValueError("unlisted counter key")
         with self._lock:
             self.counts[kind] = self.counts.get(kind, 0) + 1
+
+    def acknowledge(self, step: int) -> None:
+        """Host only: release step 1, then 2, 3 and 4, each exactly once. TLS mode only."""
+        if not self._tls:
+            raise FixtureError("acknowledgements need the TLS feed")
+        with self._lock:
+            if step != self._acknowledged + 1 or step > ACK_STEPS:
+                raise FixtureError(f"cannot acknowledge step {step} after step {self._acknowledged}")
+            self._acknowledged = step
+
+    def acknowledged(self, step: int) -> bool:
+        with self._lock:
+            return step <= self._acknowledged
 
     def start(self) -> "Feed":
         self.thread.start()

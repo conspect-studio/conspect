@@ -708,6 +708,16 @@ class FeedTests(unittest.TestCase):
 
 
 class ReleasePlaybackTests(unittest.TestCase):
+    def test_failure_tail_redacts_before_truncation_and_limits_lines(self):
+        token, cert = "A" * 43, "B" * 1100
+        lines = ["old message\n"] * 105 + [cert + "x" * 16_300, token, " TLS failure\n"]
+        tail = cc.playback_diagnostics(lines, token, cert)
+        self.assertLessEqual(len(tail), 16_384)
+        self.assertNotIn("BBBB", tail)
+        self.assertNotIn(token, tail)
+        self.assertIn("<redacted> TLS failure", tail)
+        self.assertNotIn("old message", cc.playback_diagnostics(["old message\n"] + ["ok\n"] * 100, token, cert))
+
     def test_signer_mismatch_or_multiple_signers_refused(self):
         valid = "Signer #1 certificate SHA-256 digest: " + "a" * 64
         self.assertEqual(cc.single_signer(valid), "a" * 64)
