@@ -77,6 +77,26 @@ class OfflineEntryTest {
         }
     }
 
+    @Test fun recreatedShellDoesNotAutomaticallyOpenExistingBroadcast() {
+        val previousBroadcast = LiveService.activeBroadcast
+        val previousIntent = LiveService.activeIntent
+        try {
+            LiveService.activeIntent = LiveIntent("engine", "object", true, false, false, false, 42L)
+            LiveService.activeBroadcast = true
+            val restored = Robolectric.buildActivity(ShellActivity::class.java).create(android.os.Bundle())
+            try {
+                assertNull(shadowOf(restored.get()).nextStartedActivity)
+                assertTrue(restored.get().openExistingBroadcast())
+                assertEquals(LiveActivity::class.java.name, shadowOf(restored.get()).nextStartedActivity.component?.className)
+            } finally {
+                restored.destroy()
+            }
+        } finally {
+            LiveService.activeBroadcast = previousBroadcast
+            LiveService.activeIntent = previousIntent
+        }
+    }
+
     @Test fun tvHasNoRecordingEntry() {
         val activity = Robolectric.buildActivity(ShellActivity::class.java).setup().get()
         val screen = ShellScreen(activity, FormFactor.TV, false, {}) {}

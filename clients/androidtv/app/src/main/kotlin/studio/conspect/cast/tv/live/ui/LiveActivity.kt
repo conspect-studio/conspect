@@ -249,6 +249,8 @@ class LiveActivity : Activity() {
         wantIso = state?.getBoolean("iso") ?: false
         wantMic = state?.getBoolean("mic") ?: active?.mic ?: true
         returnOn = state?.getBoolean("return") ?: true
+        chosenCamera = state?.getString("cameraId")
+        chosenCamera?.let { previewCamera.cameraId = it }
         build()
         // From "Sign in to keep sending": sign in now; the running broadcast resumes itself afterwards.
         if (state == null && intent.getBooleanExtra(EXTRA_SIGN_IN, false))
@@ -265,6 +267,7 @@ class LiveActivity : Activity() {
         out.putBoolean("iso", wantIso); out.putBoolean("mic", wantMic); out.putBoolean("return", returnOn)
         out.putBoolean("sourceCamera", wantCamera)
         out.putBoolean("sourceMic", micAvailable)
+        out.putString("cameraId", chosenCamera)
     }
 
     override fun onStart() {

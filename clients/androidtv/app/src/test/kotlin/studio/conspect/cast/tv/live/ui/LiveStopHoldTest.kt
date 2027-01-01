@@ -30,6 +30,18 @@ import java.util.concurrent.TimeUnit
 @Config(sdk = [35])
 @LooperMode(LooperMode.Mode.PAUSED)
 class LiveStopHoldTest {
+    @Test fun selectedCameraSurvivesActivityRecreation() {
+        val savedState = android.os.Bundle().apply { putString("cameraId", "front-camera") }
+        val controller = Robolectric.buildActivity(LiveActivity::class.java).create(savedState)
+        try {
+            val nextState = android.os.Bundle()
+            controller.get().onSaveInstanceState(nextState)
+            org.junit.Assert.assertEquals("front-camera", nextState.getString("cameraId"))
+        } finally {
+            controller.destroy()
+        }
+    }
+
     @Test fun statusAndSiblingChangesPreserveHoldButPauseAndReplacementPreventAStop() = exerciseHold(false)
 
     @Test @Config(sdk = [35], qualifiers = "land")

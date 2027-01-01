@@ -50,7 +50,7 @@ open class ShellActivity : Activity() {
             }, onSignIn = { startActivity(Intent(this, studio.conspect.cast.tv.live.ui.AccountActivity::class.java)) }) { dispatch(it) }
         setContentView(screen.root)
         draw()
-        if (!resumeIfTapped(intent)) openExistingBroadcast()
+        if (!resumeIfTapped(intent) && savedInstanceState == null) openExistingBroadcast()
     }
 
     override fun onNewIntent(intent: Intent) {
