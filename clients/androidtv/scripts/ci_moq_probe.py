@@ -2418,23 +2418,65 @@ def rate_causes(app_log: str, start_s: float, end_s: float) -> list[str]:
     return out
 
 
+def background_bounds(output: str, offset_ms: int) -> tuple[int, int] | None:
+    """Use the instrument's first send and last tick, not unrelated receiver sessions or nominal worker times."""
+    ticks = [(int(m[1]) - offset_ms, int(m[2])) for m in re.finditer(
+        r'^INSTRUMENTATION_STATUS: moq_bg_tick=.*?unix_ms=(\d+),video=(\d+)', output, re.M)]
+    first = next((ms for ms, video in ticks if video), None)
+    return (first // 1000 + FULL_RATE_SETTLE_S, ticks[-1][0] // 1000) if first is not None else None
+
+
 def require_full_rate(seconds: dict[int, tuple[int, int]], events: list[dict], fps: int = BG_FPS,
-                      names=FULL_RATE_EVENTS, app_log: str = '') -> tuple[list[dict], list[str]]:
+                      names=FULL_RATE_EVENTS, app_log: str = '',
+                      bounds: tuple[int, int] | None = None) -> tuple[list[dict], list[str]]:
     """Receiver video frames a second within each named event's window (to the next event), after the settle: the
     median must be at least fps - 1 and at most FULL_RATE_LOW_MAX_S seconds may fall below 80 % of fps. Returns
     (rows, failures). A named event that was not run, or a window with no receiver seconds, is a failure.
     Beside those limits (lead, run 51965818828): frames missing = fps x seconds - frames received over the window;
     more than FULL_RATE_MISSING_MAX fails, with its cause from [app_log] (rate_causes). uneven_s = seconds under 80 %
     whose deficit the next or previous second makes up (late, not lost); reported. Arrival seconds cannot tell more:
-    the receiver's media-time line (RECV-MEDIA) will."""
+    the receiver's media-time line (RECV-MEDIA) will. With host-clock bounds, check the entire background leg
+    instead of just the named events."""
     rows, bad = [], []
-    for name in names:
+    windows = []
+    if bounds is not None:
+        # Host seconds. Only omit the bucket straddling a cut, the cut itself and bounded reacquisition.
+        # Do not grant another three free seconds at every UI action. Keep the existing governor rebuild settle.
+        start, stop = bounds
+        for i, e in enumerate(events):
+            name = e['event']
+            if name == 'network-off' or name.startswith('path-dead-'):
+                continue
+            end = stop if i + 1 == len(events) else events[i + 1]['unix_ms'] // 1000
+            if i + 1 < len(events):
+                following = events[i + 1]
+                if following['event'] == 'network-off' or following['event'].startswith('path-dead-'):
+                    end = following['started_ms'] // 1000
+            at = e['unix_ms'] // 1000
+            if i == 0 and start < min(at, stop):
+                windows.append(('startup', start, min(at, stop)))
+            if name == 'network-on' or name.startswith('path-restored-'):
+                back = next((s for s in range(at + 1, min(end, at + RECV_RECOVER_S + 1))
+                             if min(seconds.get(s, (0, 0))) > 0), None)
+                if back is None:
+                    bad.append(f'{name}: no full receiver second within {RECV_RECOVER_S}s')
+                    continue
+                at = back + FULL_RATE_SETTLE_S
+            elif name in BG_FULL_RATE_EVENTS + SAVER_EVENTS:
+                at += FULL_RATE_SETTLE_S
+            windows.append((name, max(at, start), min(end, stop)))
+    for name in (names if bounds is None else ()):
         i = next((k for k, e in enumerate(events) if e['event'] == name and e.get('unix_ms')), None)
         if i is None:
-            bad.append(f'{name}: not run, the frame rate was not checked')
+            windows.append((name, None, None))
             continue
         start = events[i]['unix_ms'] // 1000 + FULL_RATE_SETTLE_S
         end = events[i + 1]['unix_ms'] // 1000 if i + 1 < len(events) and events[i + 1].get('unix_ms') else start + 20
+        windows.append((name, start, end))
+    for name, start, end in windows:
+        if start is None:
+            bad.append(f'{name}: not run, the frame rate was not checked')
+            continue
         video = [seconds[sec][0] for sec in range(start, end) if sec in seconds]
         if not video:
             bad.append(f'{name}: no receiver seconds, the frame rate was not checked')
@@ -2691,12 +2733,16 @@ def run_background(device, fingerprint: str, logs: Path, run_instrument=None, ev
     kill_bad += handoff_bad
     if recv:
         receiver_bad += network_gap_failures(recv, done, receiver_log)
-        verdict['full_rate'], rate_bad = require_full_rate(recv, done, names=BG_FULL_RATE_EVENTS + SAVER_EVENTS, app_log=app_log)
+        bounds = background_bounds(out, median_offset(done)) if full_schedule else None
+        if full_schedule and bounds is None:
+            receiver_bad.append('no timestamped sender ticks for the background frame rate')
+        verdict['full_rate'], rate_bad = require_full_rate(recv, done, names=BG_FULL_RATE_EVENTS + SAVER_EVENTS,
+                                                          app_log=app_log, bounds=bounds)
         verdict['steps'] = step_report(app_log, recv)
         for row in verdict['steps']:
             print('step ' + ' '.join(f'{k}={v}' for k, v in row.items()), file=sys.stderr)
         kill_bad += step_problems(verdict['steps'])
-        print('full rate under heat and battery steps: ' + json.dumps(verdict['full_rate']), file=sys.stderr)
+        print('background receiver frame rate: ' + json.dumps(verdict['full_rate']), file=sys.stderr)
         receiver_bad += rate_bad
     d = verdict.get('delivery')
     if d is not None and (not d.get('judged') or not d.get('audio_ok')):
@@ -2910,6 +2956,9 @@ def collect(binary: Path, work: Path, logs: Path, receiver_binary: Path | None =
 # Combined round (lead, #1070): sending + return playing + ISO recording at once, with a 15 s network cut.
 COMBINED_S = 150
 COMBINED_CUT_AT_S, COMBINED_CUT_S = 60, 15
+# The device starts ISO two seconds before the timed loop and stops it just after. Even ignoring that head
+# start, allow one tick for start-up and one for stop/first-to-last picture PTS rounding, not a shorter take.
+COMBINED_EDGE_S = 2
 
 
 # Lead (run 9e82f26c): the combined ISO had a 171 ms hole in the SOUND, yet audio_coverage_ok was true. That check
@@ -2951,13 +3000,30 @@ def combined_ticks(out: str) -> list[dict]:
     return rows
 
 
+def sustained_recovery(samples: list[tuple[int, bool]], restored_ms: int | None, leg: str,
+                       absent: str, bad: list[str]) -> int | None:
+    """Wall-clock milliseconds, not tick indices. Require at least three consecutive samples through stop."""
+    if restored_ms is None or not any(good for _, good in samples):
+        bad.append(absent)
+        return None
+    # A good second during reacquisition is not yet recovery. Time the uninterrupted suffix.
+    stable = 1 + max((i for i, (_, good) in enumerate(samples) if not good), default=-1)
+    if len(samples) - stable < 3:
+        bad.append(f'{leg} did not stay back through the end of the round')
+        return None
+    elapsed = samples[stable][0] - restored_ms
+    if elapsed > RECV_RECOVER_S * 1000:
+        bad.append(f'{leg} resumed after {elapsed} ms (limit {RECV_RECOVER_S}s)')
+    return elapsed // 1000
+
+
 def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv_seconds: dict[int, tuple[int, int]] | None) -> dict:
     """Pure. Return playing and ISO recording through the cut, judged from the per-second ticks around the event
     wall clock; the ISO file must be frame-complete (no >100 ms picture gap, no regression, strict decode)."""
     ticks = combined_ticks(out)
     # Ticks carry the device clock; events the host's, converted with each event's measured offset.
-    off = next((dev_ms(e) for e in events if e['event'] == 'network-off'), None)
-    on = next((dev_ms(e) for e in events if e['event'] == 'network-on'), None)
+    off = next((dev_ms(e) for e in events if e['event'] == 'network-off' and e.get('unix_ms') is not None), None)
+    on = next((dev_ms(e) for e in events if e['event'] == 'network-on' and e.get('unix_ms') is not None), None)
     bad = [p for p in (clock_problem(e) for e in events) if p]
     bad.extend(network_command_failures(events))
     def window(t):
@@ -2971,33 +3037,43 @@ def combined_verdict(out: str, events: list[dict], iso_result: dict | None, recv
         bad.append('no sending interruption observed inside the cut')
     if not any(t.get('sending') == 'true' and int(t.get('video', 0)) > 0 for t in by['before']):
         bad.append('sending not observed before the cut')
-    # Recovery: the first second after network-on with sent video and return audio again.
-    sent_back = next((i for i, t in enumerate(after) if t.get('sending') == 'true' and int(t.get('video', 0)) > 0), None)
-    return_back = next((i for i, t in enumerate(after) if int(t.get('return_frames', 0)) > 0), None)
-    iso_on = [t.get('iso') == 'true' for t in ticks if t.get('iso') is not None]
+    # The instrument sleeps a second between counter deltas. Reject a lost tick (allow scheduling jitter)
+    # or a truncated transcript: neither proves continuous media through the requested round.
+    stamps = [int(t.get('unix_ms', 0)) for t in ticks]
+    elapsed_ms = stamps[-1] - stamps[0] if stamps else 0
+    if elapsed_ms < (COMBINED_S - COMBINED_EDGE_S) * 1000 or any(not 0 < b - a < 2000 for a, b in zip(stamps, stamps[1:])):
+        bad.append('incomplete combined tick timeline')
+    sent = [(int(t['unix_ms']), t.get('sending') == 'true' and int(t.get('video', 0)) > 0
+             and int(t.get('audio', 0)) > 0) for t in after]
+    played = [(int(t['unix_ms']), t.get('return_playing') == 'true' and int(t.get('return_frames', 0)) > 0)
+              for t in after]
+    sent_back = sustained_recovery(sent, on, 'sending', 'sending never resumed after the cut', bad)
+    return_back = sustained_recovery(played, on, 'return', 'return never resumed after the cut', bad)
+    iso_on = [t.get('iso') == 'true' for t in ticks]
     if not ticks:
         bad.append('no ticks')
     if any(not x for x in iso_on[3:]):
         bad.append('ISO not recording for a whole second after start')
     if not by['before'] or not any(int(t.get('return_frames', 0)) > 0 for t in by['before']):
         bad.append('return never played before the cut')
-    if sent_back is None:
-        bad.append('sending never resumed after the cut')
-    if return_back is None:
-        bad.append('return never resumed after the cut')
     # Receiver buckets use host time. Exclude the boundary bucket, which can include pre-restore media.
     restore = next((e for e in events if e['event'] == 'network-on'), None)
-    receiver_back = None
-    if restore and after and not clock_problem(restore):
+    buckets = []
+    if restore and on is not None and after and not clock_problem(restore):
         start = restore['unix_ms'] // 1000 + 1
-        end = (max(int(t['unix_ms']) for t in after) - restore['offset_ms'] - restore['clock_error_ms']) // 1000
-        receiver_back = next((sec - start for sec, (video, audio) in sorted((recv_seconds or {}).items())
-                              if start <= sec < end and video > 0 and audio > 0), None)
-    if receiver_back is None:
-        bad.append('receiver did not confirm audio and video after the cut')
+        end = (stamps[-1] - restore['offset_ms'] - restore['clock_error_ms']) // 1000
+        buckets = [(sec * 1000, min((recv_seconds or {}).get(sec, (0, 0))) > 0) for sec in range(start, end)]
+    # Fewer than three observations (including a stray late bucket) never confirm recovery.
+    receiver_back = sustained_recovery(buckets if sum(good for _, good in buckets) >= 3 else [],
+                                       restore.get('unix_ms') if restore else None, 'receiver',
+                                       'receiver did not confirm audio and video after the cut', bad)
     if iso_result is None:
         bad.append('no ISO file')
     else:
+        minimum_us = (max(COMBINED_S * 1000, elapsed_ms) - COMBINED_EDGE_S * 1000) * 1000
+        span = iso_result.get('picture_span_us_floor')
+        if not isinstance(span, int) or span < minimum_us:
+            bad.append(f'ISO picture span {span} us, need at least {minimum_us} us')
         for k in ('gaps_over_100ms', 'regressions', 'repeats'):
             if iso_result.get(k):
                 bad.append(f'ISO {k}={iso_result[k]}')

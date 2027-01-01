@@ -827,12 +827,13 @@ class CombinedTest(unittest.TestCase):
     """Probe-based combined round: sending, return playing and the ISO through a 15 s cut (lead, #1070)."""
     EVENTS = [dict(event='network-off', unix_ms=60_000, offset_ms=0, clock_error_ms=5, exit=[0]),
               dict(event='network-on', unix_ms=75_000, offset_ms=0, clock_error_ms=5, exit=[0])]
-    CLEAN = dict(gaps_over_100ms=0, regressions=0, repeats=0, video_packet_order_violations=0, audio_coverage_ok=True)
-    RECEIVER = {76: (30, 47)}
+    CLEAN = dict(gaps_over_100ms=0, regressions=0, repeats=0, video_packet_order_violations=0, audio_coverage_ok=True,
+                 picture_span_us_floor=150_000_000)
+    RECEIVER = {s: (30, 47) for s in range(76, 149)}
 
     def out(self, back=True):
         lines = []
-        for s in range(0, 120):
+        for s in range(0, 150):
             cut = 60 <= s < 75 or (not back and s >= 75)
             lines.append(f'INSTRUMENTATION_STATUS: moq_combined_tick=unix_ms={s * 1000 + 500},video={0 if cut else 30},'
                          f'audio=47,sending={str(not cut).lower()},return_playing={str(not cut).lower()},'
@@ -848,6 +849,60 @@ class CombinedTest(unittest.TestCase):
         for receiver in ({}, {75: (30, 47)}, {76: (30, 0), 77: (0, 47)}, {119: (30, 47)}):
             v = mp.combined_verdict(self.out(), self.EVENTS, dict(self.CLEAN), receiver)
             self.assertEqual(v['failures'], ['receiver did not confirm audio and video after the cut'])
+
+    def test_each_leg_must_recover_promptly_and_stay_back(self):
+        for good in (range(145, 146), range(110, 150), range(78, 85), range(76, 149)):
+            for leg, field in [('sending', 'audio=47'), ('sending', 'video=30'), ('return', 'return_frames=48000'),
+                               ('receiver', None)]:
+                with self.subTest(good=good, leg=leg, field=field):
+                    lines = self.out().splitlines()
+                    recv = dict(self.RECEIVER)
+                    for s in range(75, 150):
+                        if s not in good:
+                            if field:
+                                lines[s] = lines[s].replace(field, field.split('=')[0] + '=0')
+                            else:
+                                recv.pop(s, None)
+                    if not field and good.stop == 149:
+                        del recv[120]  # a missing receiver bucket is not evidence
+                    v = mp.combined_verdict('\n'.join(lines), self.EVENTS, self.CLEAN, recv)
+                    self.assertTrue(any(leg in f for f in v['failures']), v)
+
+    def test_no_compressed_recovery_clock_or_abbreviated_tail(self):
+        lines = self.out().splitlines()
+        for ticks in (lines[:83], lines[:75] + lines[145:], lines[:90] + lines[100:]):
+            self.assertFalse(mp.combined_verdict('\n'.join(ticks), self.EVENTS, self.CLEAN, self.RECEIVER)['ok'])
+
+    def test_recovery_uses_elapsed_milliseconds_not_the_number_of_ticks(self):
+        # Each tick takes 1.1 s after restore. Tick 28 is late despite its small index.
+        lines = self.out().splitlines()
+        for s in range(75, 150):
+            lines[s] = lines[s].replace(str(s * 1000 + 500), str(75_500 + (s - 75) * 1100), 1)
+            if s < 103:
+                lines[s] = lines[s].replace('return_frames=48000', 'return_frames=0')
+        recv = {s: (30, 47) for s in range(76, 156)}
+        v = mp.combined_verdict('\n'.join(lines), self.EVENTS, self.CLEAN, recv)
+        self.assertEqual(v['return_back_after_s'], 31)
+        self.assertTrue(any('return' in f for f in v['failures']))
+        self.assertTrue(any('ISO picture span' in f for f in v['failures']))
+
+    def test_tick_evidence_must_be_present(self):
+        for field in ('unix_ms=120500,', 'audio=47,', 'return_playing=true,', 'iso=true,'):
+            lines = self.out().splitlines()
+            lines[120] = lines[120].replace(field, '')
+            self.assertFalse(mp.combined_verdict('\n'.join(lines), self.EVENTS, self.CLEAN, self.RECEIVER)['ok'], field)
+
+    def test_iso_span_must_cover_the_actual_take(self):
+        for span in (None, 1_000_000, 147_999_999):
+            iso = dict(self.CLEAN)
+            if span is None:
+                del iso['picture_span_us_floor']
+            else:
+                iso['picture_span_us_floor'] = span
+            v = mp.combined_verdict(self.out(), self.EVENTS, iso, self.RECEIVER)
+            self.assertTrue(any('ISO picture span' in f for f in v['failures']), v)
+        v = mp.combined_verdict(self.out(), self.EVENTS, dict(self.CLEAN, picture_span_us_floor=148_000_000), self.RECEIVER)
+        self.assertTrue(v['ok'], v['failures'])
 
     def test_cut_without_sending_interruption_fails(self):
         v = mp.combined_verdict(self.out().replace('sending=false', 'sending=true'), self.EVENTS, dict(self.CLEAN), self.RECEIVER)
@@ -1420,9 +1475,10 @@ class ClockOffsetTest(unittest.TestCase):
         lines = [f'INSTRUMENTATION_STATUS: moq_combined_tick=unix_ms={s * 1000 + 500},video={0 if 60 <= s < 75 else 30},'
                  f'audio=47,sending={str(not 60 <= s < 75).lower()},return_playing=true,'
                  f'return_frames={0 if 60 <= s < 75 else 48000},iso=true,iso_problem=null'
-                 for s in range(120)]
+                  for s in range(150)]
         v = mp.combined_verdict('\n'.join(lines), ev, dict(gaps_over_100ms=0, regressions=0, repeats=0,
-                                video_packet_order_violations=0, audio_coverage_ok=True), {76: (30, 47)})
+                                video_packet_order_violations=0, audio_coverage_ok=True, picture_span_us_floor=150_000_000),
+                                {s: (30, 47) for s in range(76, 150)})
         self.assertEqual((15, True), (v['cut_ticks'], v['ok']))
         v = mp.combined_verdict('\n'.join(lines), [dict(event='network-off', unix_ms=60_000)], None, None)
         self.assertIn('network-off: clock not measured', v['failures'])
@@ -1938,6 +1994,37 @@ class Y4mToPngTest(unittest.TestCase):
 class FullRateTest(unittest.TestCase):
     """Owner rule (#1156): heat and battery steps never lower the frame rate; judged at the receiver."""
     base = 1_800_000_000
+
+    def test_entire_background_timeline_not_only_the_governor_steps(self):
+        events = [dict(event=name, unix_ms=(self.base + t) * 1000 + 400, started_ms=(self.base + t) * 1000)
+                  for t, name, _ in mp.bg_events(120)]
+        end = events[-1]['unix_ms'] // 1000 + 58  # use actual ticks, not a fictitious extra two seconds
+        recv = {s: (30, 47) for s in range(self.base + 5, end)}
+        for e in events:
+            s = e['unix_ms'] // 1000
+            if e['event'].startswith('path-dead-') or e['event'] == 'network-off':
+                duration = 120 if e['event'] == 'network-off' else int(e['event'].split('-')[-1])
+                for k in range(s, s + duration + 5):
+                    recv.pop(k)
+        out = '\n'.join(f'INSTRUMENTATION_STATUS: moq_bg_tick=t={s - self.base},unix_ms={s * 1000 + 1250},video=30,audio=47,leases=1'
+                        for s in range(self.base + 2, end + 1))
+        bounds = mp.background_bounds(out, 1100)
+        self.assertEqual(bounds, (self.base + 5, end))
+        def check(data):
+            return mp.require_full_rate(data, events, bounds=bounds)[1]
+        self.assertEqual([], check(recv))
+        names = mp.BG_FULL_RATE_EVENTS + mp.SAVER_EVENTS
+        named_seconds = {s for event, following in zip(events, events[1:]) if event['event'] in names
+                         for s in range(event['unix_ms'] // 1000, following['unix_ms'] // 1000)}
+        trickle = {s: (v if s in named_seconds else 1, a) for s, (v, a) in recv.items()}
+        self.assertEqual([], mp.require_full_rate(trickle, events, names=names)[1])
+        self.assertTrue(check(trickle))
+        for name in ('startup', 'lock', 'doze', 'thermal-reset', 'call', 'path-restored-5', 'network-on'):
+            at = next((e['unix_ms'] // 1000 for e in events if e['event'] == name), self.base + 5)
+            slow = dict(recv)
+            for s in range(at + 6, at + 12):
+                slow[s] = (1, 47)
+            self.assertTrue(any(name in problem for problem in check(slow)), name)
 
     def events(self):
         return [dict(event='thermal-critical', unix_ms=(self.base + 0) * 1000), dict(event='thermal-reset', unix_ms=(self.base + 30) * 1000),
