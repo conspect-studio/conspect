@@ -4,6 +4,7 @@ import android.media.AudioAttributes
 import android.os.SystemClock
 import android.view.Surface
 import dev.moq.Moq
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -113,6 +114,7 @@ internal class MoqReturnPlayer(
     private val audioSubscription: uniffi.moq.MoqSubscription = AUDIO_SUBSCRIPTION,
     private val videoSubscription: uniffi.moq.MoqSubscription = VIDEO_SUBSCRIPTION,
     private val surfaceSlot: ReturnSurfaceSlot<Surface>? = null,
+    private val connect: suspend (String, MoqTls) -> Moq = { url, options -> dialMoq(url, options) },
 ) {
     private val stagesSeen = java.util.Collections.synchronizedSet(HashSet<String>())
     private fun reached(name: String) { if (stagesSeen.add(name)) stage(name) }
@@ -152,6 +154,7 @@ internal class MoqReturnPlayer(
         set(v) { field = v; audio?.volume = v }
 
     private inner class Leg(val id: Int, val lease: Lease, val moq: Moq) {
+        val renewalEnded = CompletableDeferred<Unit>()
         var picture: Picture? = null
         var hasAudio = false
         val jobs = ArrayList<Job>()
@@ -310,9 +313,13 @@ internal class MoqReturnPlayer(
         }
     }
 
-    private fun lost(f: LegFailure) {
-        if (synchronized(lock) { machine.state is LegState.Live }) reconnects++
-        post(LegEvent.Lost(f, nowMs()))
+    private fun lost(f: LegFailure, from: Leg? = null) {
+        val (effects, state) = synchronized(lock) {
+            if (from != null && current !== from) return
+            if (machine.state is LegState.Live) reconnects++
+            machine.on(LegEvent.Lost(f, nowMs())) to machine.state
+        }
+        applyEffects(effects, state)
     }
 
     private suspend fun dial(attempt: Int) {
@@ -346,7 +353,7 @@ internal class MoqReturnPlayer(
     private suspend fun open(): Leg {
         val lease = leases.acquire()
         reached("lease")
-        val moq = try { dialMoq(lease.url, tls) } catch (e: Throwable) { runCatching { leases.release(lease) }; throw e }
+        val moq = try { connect(lease.url, tls) } catch (e: Throwable) { runCatching { leases.release(lease) }; throw e }
         reached("dialled")
         return Leg(feeds.incrementAndGet(), lease, moq)
     }
@@ -579,32 +586,39 @@ internal class MoqReturnPlayer(
                     g.switched()?.let(::promotePendingLocked)
                 }
             }
-            // Track ended. With a renewal leg ready this is the old lease running out: switch to it now (counted as a
-            // renewal failure if the two never overlapped). Otherwise, for the active leg, a drop.
-            if (oldLegEnded(leg)) return
-            if (synchronized(lock) { current?.id == leg.id }) lost(LegFailure.Network("track ended"))
         } catch (e: Throwable) {
             if (e is kotlinx.coroutines.CancellationException) return
-            if (oldLegEnded(leg)) return
-            val isCurrent = synchronized(lock) { current?.id == leg.id }
-            if (isCurrent) lost(classifyMoq(e)) else synchronized(lock) {
-                if (pending?.id == leg.id) { gate?.dropPending(leg.id); pending?.close(); pending = null }
-            }
+            trackEnded(leg, classifyMoq(e))
+            return
         }
+        trackEnded(leg, LegFailure.Network("track ended"))
     }
 
-    /** The current leg's media ended while a renewal leg is subscribed: hand over at once instead of dropping. */
-    private fun oldLegEnded(leg: Leg): Boolean {
-        synchronized(lock) {
-            if (current?.id != leg.id || pending == null) return false
-            val g = gate ?: return false
-            val before = g.renewalGapUs
-            for (u in g.forceSwitch()) { audioUnitsAdmitted++; if (audio?.push(u as Coded) == false) audioUnitsRefused++ }
-            renewalFailures++
-            renewalLog += "forced t=${nowMs()} gap_ms=${(g.renewalGapUs - before) / 1000}"
-            g.switched()?.let(::promotePendingLocked)
-        }
+    /** Only the first failure of a pending leg clears it and wakes the current leg's renewal worker. */
+    private fun dropPendingLocked(leg: Leg): Boolean {
+        if (pending !== leg) return false
+        pending = null
+        gate?.dropPending(leg.id)
+        leg.close()
+        leg.renewalEnded.complete(Unit)
         return true
+    }
+
+    private fun trackEnded(leg: Leg, failure: LegFailure) {
+        synchronized(lock) {
+            if (dropPendingLocked(leg) || current !== leg) return
+            // If the current leg ends first, hand over at once instead of dropping both legs.
+            val g = gate
+            if (pending != null && g != null) {
+                val before = g.renewalGapUs
+                for (u in g.forceSwitch()) { audioUnitsAdmitted++; if (audio?.push(u as Coded) == false) audioUnitsRefused++ }
+                renewalFailures++
+                renewalLog += "forced t=${nowMs()} gap_ms=${(g.renewalGapUs - before) / 1000}"
+                g.switched()?.let(::promotePendingLocked)
+                return
+            }
+        }
+        lost(failure, from = leg)
     }
 
     private fun promotePendingLocked(retiredId: Int) {
@@ -635,26 +649,26 @@ internal class MoqReturnPlayer(
         leg.jobs += scope.launch {
             delay((t.renewAtMs - nowMs()).coerceAtLeast(0))
             var attempt = 0
-            while (synchronized(lock) { current?.id == leg.id && pending == null }) {
+            while (t.canRenew(nowMs()) && synchronized(lock) { current === leg && pending == null }) {
                 attempt++; renewalAttempts++
                 val next = try { open() } catch (e: LeaseRefused) {
-                    if (e.failure.hold != null) { lost(e.failure); return@launch }
+                    if (e.failure.hold != null) { lost(e.failure, from = leg); return@launch }
                     null
                 } catch (_: Throwable) { null }
                 if (next != null) {
                     val ok = synchronized(lock) {
-                        if (current?.id != leg.id) false else { pending = next; pendingSinceMs = nowMs(); gate?.offer(next.id); true }
+                        if (current !== leg) false else { pending = next; pendingSinceMs = nowMs(); gate?.offer(next.id); true }
                     }
                     if (!ok) { next.close(); return@launch }
-                    try { subscribe(next, initial = false); renewalLog += "attempt=$attempt ok t=${nowMs()}"; return@launch } catch (_: Throwable) {
-                        synchronized(lock) {
-                            // A pump may already have promoted this leg before subscribe returned.
-                            if (current === next) return@launch
-                            gate?.dropPending(next.id)
-                            if (pending === next) pending = null
-                        }
-                        next.close()
+                    try {
+                        subscribe(next, initial = false)
+                    } catch (_: Throwable) {
+                        synchronized(lock) { dropPendingLocked(next) }
                     }
+                    // Promotion closes the old leg and cancels this worker. A pending exit wakes the same worker,
+                    // even if a pump ended before subscribe returned; only this worker applies backoff and retries.
+                    if (synchronized(lock) { pending === next }) renewalLog += "attempt=$attempt waiting t=${nowMs()}"
+                    next.renewalEnded.await()
                 }
                 renewalLog += "attempt=$attempt failed t=${nowMs()}"
                 val retry = t.retryRenewAt(nowMs(), t.backoffMs(attempt)) ?: break
@@ -664,7 +678,7 @@ internal class MoqReturnPlayer(
             delay((t.stopAtMs - nowMs()).coerceAtLeast(0))
             if (synchronized(lock) { current?.id == leg.id && pending == null }) {
                 renewalFailures++; renewalLog += "failed t=${nowMs()}"
-                lost(LegFailure.Network("lease renewal failed"))
+                lost(LegFailure.Network("lease renewal failed"), from = leg)
             }
         }
     }
