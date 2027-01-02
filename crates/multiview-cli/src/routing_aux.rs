@@ -3163,17 +3163,20 @@ mod tests {
 
     #[test]
     fn layout_preview_never_marks_a_held_render_fresh() {
-        let (inputs, feed, _) = layout_preview_fixture();
+        let (inputs, feed, set) = layout_preview_fixture();
         let mut state = AuxState::default();
+        let program_store = Arc::clone(&set.load()[0].store);
         let depth = u64::try_from(crate::aux_layout::LAYOUT_RING_BUFFERS).unwrap();
         let pinned: Vec<_> = (0..depth)
             .map(|i| {
+                let _ = program_store.read_at(tick(i).pts);
                 state.tick(&inputs, tick(i));
                 let published = feed.slot.latest.load().unwrap();
                 assert_eq!(published.tick, i);
                 published
             })
             .collect();
+        let _ = program_store.read_at(tick(depth).pts);
         state.tick(&inputs, tick(depth));
         assert_eq!(
             state.per_me_layout["layout:wall"]
@@ -3190,6 +3193,7 @@ mod tests {
         ));
         assert_eq!(feed.slot.work().unwrap().published, depth);
         drop(pinned);
+        let _ = program_store.read_at(tick(depth + 1).pts);
         state.tick(&inputs, tick(depth + 1));
         assert_eq!(feed.slot.latest.load().unwrap().tick, depth + 1);
     }
