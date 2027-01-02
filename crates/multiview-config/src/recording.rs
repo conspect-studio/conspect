@@ -207,6 +207,9 @@ pub struct IsoRecording {
     /// never starts writing on its own.
     #[serde(default)]
     pub armed: bool,
+    /// Whether to encode the recording as HEVC. Defaults to `false`.
+    #[serde(default)]
+    pub hevc: bool,
     /// Directory the segments land in. Absent ⇒ the engine's recording root
     /// joined with the source id. Must be absolute when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -391,6 +394,7 @@ mod tests {
     fn iso(armed: bool) -> IsoRecording {
         IsoRecording {
             armed,
+            hevc: false,
             location: Some(
                 std::env::temp_dir()
                     .join("conspect-rec-cam1")
@@ -406,6 +410,21 @@ mod tests {
             disk: disk(),
             container: IsoContainer::default(),
         }
+    }
+
+    #[test]
+    fn iso_hevc_defaults_false_and_round_trips_when_enabled() {
+        let mut recording = iso(false);
+        let mut legacy_json = serde_json::to_value(&recording).unwrap();
+        legacy_json.as_object_mut().unwrap().remove("hevc");
+        let legacy: IsoRecording = serde_json::from_value(legacy_json).unwrap();
+        assert!(!legacy.hevc);
+
+        recording.hevc = true;
+        let serialized = serde_json::to_value(&recording).unwrap();
+        assert_eq!(serialized["hevc"], true);
+        let back: IsoRecording = serde_json::from_value(serialized).unwrap();
+        assert!(back.hevc);
     }
 
     #[test]

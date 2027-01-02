@@ -25,6 +25,9 @@ use multiview_ffmpeg::packet::{EncodedPacket, StreamCodecParameters};
 use multiview_framestore::SwapCell;
 use sha2::Digest as _;
 
+#[path = "iso_hevc.rs"]
+mod hevc;
+
 /// Packets one recording may queue.
 const QUEUE_PACKETS: usize = 4096;
 /// Bytes one recording may queue: about 25 s at 20 Mbit/s.
@@ -261,6 +264,7 @@ pub struct Status {
 }
 
 struct Shared {
+    encoder: Mutex<std::sync::Weak<Mutex<std::process::Child>>>,
     state: Mutex<(State, Option<String>)>,
     files: AtomicU64,
     bytes: AtomicU64,
@@ -278,6 +282,19 @@ struct Shared {
 }
 
 impl Shared {
+    fn abort_encoder(&self) {
+        if let Some(child) = self
+            .encoder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+        {
+            let mut child = child.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = child.kill();
+            let _ = child.try_wait();
+        }
+    }
+
     fn set(&self, state: State, error: Option<String>) {
         let mut now = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         now.0 = state;
@@ -316,6 +333,44 @@ impl Recorder {
     /// Why it cannot: another recording of the source runs, the settings have no
     /// folder, or the folder cannot be used.
     pub fn start(id: &str, root: &Path, settings: &IsoRecording) -> Result<Self, String> {
+        Self::start_inner(id, root, settings, None)
+    }
+
+    pub(crate) fn start_hevc(
+        source: &multiview_config::Source,
+        root: &Path,
+        settings: &IsoRecording,
+    ) -> Result<Self, String> {
+        let multiview_config::SourceKind::Hls { url, .. } = &source.kind else {
+            return Err("HEVC recording requires HLS".into());
+        };
+        // The encoder sees this URL in argv. Never pass userinfo or signed queries.
+        if !url.starts_with("https://")
+            || url.contains(['@', '?', '#', '\\'])
+            || url.chars().any(char::is_whitespace)
+        {
+            return Err("HEVC needs a public HTTPS playlist without credentials".into());
+        }
+        if settings.retention.keep_duration_seconds.is_none()
+            || settings.retention.keep_size_gib.is_some()
+            || settings.retention.max_segments.is_some()
+        {
+            return Err("HEVC requires duration-only retention".into());
+        }
+        if !settings.container.is_default() {
+            return Err("HEVC recording requires HLS and Matroska".into());
+        }
+        Self::start_inner(&source.id, root, settings, Some(source.clone()))
+    }
+
+    // Both paths reserve and release the same exclusive source slot.
+    #[allow(clippy::too_many_lines)]
+    fn start_inner(
+        id: &str,
+        root: &Path,
+        settings: &IsoRecording,
+        transcode: Option<multiview_config::Source>,
+    ) -> Result<Self, String> {
         static GENERATION: AtomicU64 = AtomicU64::new(1);
         let folder = prepare_folder(root, settings.location.as_deref().map(Path::new), id)?;
         let disk = DiskAdmission::new(settings.disk, RecordingKind::Iso)
@@ -334,6 +389,7 @@ impl Recorder {
             return Err("the source is being recorded already".to_owned());
         }
         let shared = Arc::new(Shared {
+            encoder: Mutex::default(),
             state: Mutex::new((State::Waiting, None)),
             files: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
@@ -347,6 +403,28 @@ impl Recorder {
         });
         let (sender, items) = std::sync::mpsc::sync_channel(QUEUE_PACKETS);
         let (finished, done) = std::sync::mpsc::sync_channel(1);
+        if let Some(source) = transcode {
+            let progress = Arc::clone(&shared);
+            let slot = Arc::clone(&tap);
+            std::thread::Builder::new()
+                .name("multiview-iso-hevc".to_owned())
+                .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
+                    hevc::run(&source, &folder, &progress);
+                    slot.armed.store(false, Ordering::Release);
+                    progress.ended.store(true, Ordering::Release);
+                    let _ = finished.try_send(());
+                })
+                .map_err(|error| {
+                    tap.armed.store(false, Ordering::Release);
+                    format!("HEVC worker could not start: {error}")
+                })?;
+            return Ok(Self {
+                source: id.to_owned(),
+                tap,
+                shared,
+                done: Mutex::new(done),
+            });
+        }
         let (checksums, finished_files) = std::sync::mpsc::channel::<(String, serde_json::Value)>();
         let checked = folder.clone();
         std::thread::Builder::new()
@@ -473,6 +551,7 @@ impl Recorder {
         let finished = !matches!(done.recv_timeout(left), Err(RecvTimeoutError::Timeout));
         if !finished {
             self.shared.abandoned.store(true, Ordering::Release);
+            self.shared.abort_encoder();
         }
         finished
     }
@@ -490,6 +569,7 @@ impl Recorder {
 impl Drop for Recorder {
     fn drop(&mut self) {
         self.end();
+        self.shared.abort_encoder();
     }
 }
 
@@ -904,6 +984,71 @@ impl Writer {
 
 /// The folder of source `id`: in `chosen`, which has to be inside `root`, or in `root`
 /// itself. Missing folders below `root` are made. None of them may be a link.
+fn prune_hevc(folder: &Path, seconds: u64) {
+    // Only the single writer for this source calls this. Keep the newest segment
+    // even if the source stalled, and never follow links or remove locked takes.
+    let Some(prefix) = folder.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    let mut takes = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((attempt, suffix)) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(prefix))
+            .and_then(|n| n.strip_prefix('_'))
+            .and_then(|n| n.strip_suffix(".mkv"))
+            .and_then(|n| n.split_once('_'))
+        else {
+            continue;
+        };
+        let Some((stamp, sequence)) = suffix.split_once('_') else {
+            continue;
+        };
+        if sequence.len() != 6 || !sequence.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if stamp.len() != 16
+            || !stamp.bytes().enumerate().all(|(i, b)| match i {
+                8 => b == b'T',
+                15 => b == b'Z',
+                _ => b.is_ascii_digit(),
+            })
+            || attempt.len() < 13
+            || !attempt.bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_file() && !meta.permissions().readonly() {
+            if let Ok(modified) = meta.modified() {
+                takes.push((modified, entry.path()));
+            }
+        }
+    }
+    takes.sort_unstable();
+    takes.pop();
+    for (modified, path) in takes {
+        if modified.elapsed().is_ok_and(|age| age.as_secs() > seconds)
+            && path
+                .with_extension("lock")
+                .try_exists()
+                .is_ok_and(|exists| !exists)
+            && path
+                .with_extension("mkv.lock")
+                .try_exists()
+                .is_ok_and(|exists| !exists)
+        {
+            if let Err(error) = std::fs::remove_file(&path) {
+                tracing::warn!(%error, "cannot expire HEVC segment");
+            }
+        }
+    }
+}
+
 fn prepare_folder(root: &Path, chosen: Option<&Path>, id: &str) -> Result<PathBuf, String> {
     let is_folder =
         |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir());
