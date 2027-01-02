@@ -4,6 +4,27 @@ const RETENTION_CHECK: Duration = Duration::from_secs(60);
 const RESTART_DELAY: Duration = Duration::from_secs(2);
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+// Never hold the child lock over a disk access, sleep, or blocking wait.
+struct Encoder(Arc<Mutex<std::process::Child>>);
+
+impl Encoder {
+    fn try_wait(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .try_wait()
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        let _ = self.0.lock().unwrap_or_else(PoisonError::into_inner).kill();
+        while matches!(self.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc<Shared>) {
     let Some(iso) = source.iso.as_ref() else {
         shared.set(
@@ -140,6 +161,12 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
             .spawn()
         {
             Ok(mut child) => {
+                let mut input = child.stdin.take();
+                let child = Encoder(Arc::new(Mutex::new(child)));
+                *shared
+                    .encoder
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&child.0);
                 shared.set(State::Waiting, None);
                 let mut last_progress = Instant::now();
                 let mut last_bytes = 0_u64;
@@ -147,7 +174,7 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
                 let attempt_prefix = format!("{}_{attempt}_", safe_name(&source.id));
                 loop {
                     if shared.stop.load(Ordering::Acquire) {
-                        if let Some(stdin) = child.stdin.as_mut() {
+                        if let Some(stdin) = input.as_mut() {
                             let _ = std::io::Write::write_all(stdin, b"q\n");
                             let _ = std::io::Write::flush(stdin);
                         }
@@ -158,10 +185,6 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
                             }
                             std::thread::sleep(Duration::from_millis(50));
                         }
-                        if matches!(child.try_wait(), Ok(None)) {
-                            let _ = child.kill();
-                        }
-                        let _ = child.wait();
                         break;
                     }
                     match child.try_wait() {
@@ -181,8 +204,6 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
                             if admission != DiskDecision::Allow {
                                 shared
                                     .set(State::DiskFull, Some("disk reserve reached".to_owned()));
-                                let _ = child.kill();
-                                let _ = child.wait();
                                 break;
                             }
                             if let Ok(entries) = std::fs::read_dir(&folder) {
@@ -225,8 +246,6 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
                                 }
                             }
                             if last_progress.elapsed() >= STALL_TIMEOUT {
-                                let _ = child.kill();
-                                let _ = child.wait();
                                 shared
                                     .set(State::Failing, Some("HLS recording stalled".to_owned()));
                                 break;
@@ -239,11 +258,7 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
                             }
                             wait_or_stop(&shared, Duration::from_secs(1));
                         }
-                        Err(_) => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break;
-                        }
+                        Err(_) => break,
                     }
                 }
             }

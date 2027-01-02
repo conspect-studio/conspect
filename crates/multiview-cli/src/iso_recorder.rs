@@ -264,6 +264,7 @@ pub struct Status {
 }
 
 struct Shared {
+    encoder: Mutex<std::sync::Weak<Mutex<std::process::Child>>>,
     state: Mutex<(State, Option<String>)>,
     files: AtomicU64,
     bytes: AtomicU64,
@@ -281,6 +282,19 @@ struct Shared {
 }
 
 impl Shared {
+    fn abort_encoder(&self) {
+        if let Some(child) = self
+            .encoder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+        {
+            let mut child = child.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = child.kill();
+            let _ = child.try_wait();
+        }
+    }
+
     fn set(&self, state: State, error: Option<String>) {
         let mut now = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         now.0 = state;
@@ -373,6 +387,7 @@ impl Recorder {
             return Err("the source is being recorded already".to_owned());
         }
         let shared = Arc::new(Shared {
+            encoder: Mutex::default(),
             state: Mutex::new((State::Waiting, None)),
             files: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
@@ -534,6 +549,7 @@ impl Recorder {
         let finished = !matches!(done.recv_timeout(left), Err(RecvTimeoutError::Timeout));
         if !finished {
             self.shared.abandoned.store(true, Ordering::Release);
+            self.shared.abort_encoder();
         }
         finished
     }
@@ -551,6 +567,7 @@ impl Recorder {
 impl Drop for Recorder {
     fn drop(&mut self) {
         self.end();
+        self.shared.abort_encoder();
     }
 }
 

@@ -316,6 +316,7 @@ fn the_last_room_in_the_queue_is_taken_once() {
 fn stand_still(id: &str) -> (Arc<Shared>, Receiver<Item>) {
     let tap = tap(id);
     let shared = Arc::new(Shared {
+        encoder: Mutex::default(),
         state: Mutex::new((State::Waiting, None)),
         files: AtomicU64::new(0),
         bytes: AtomicU64::new(0),
