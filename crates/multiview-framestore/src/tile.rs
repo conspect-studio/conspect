@@ -864,7 +864,9 @@ mod publication_tests {
             store.latch_watermark_seq.load(Ordering::Relaxed),
             NO_LATCH_SEQ
         );
-        assert_eq!(store.retained_frames(), 0);
+        // begin_timeline fences selection but leaves the old snapshot alive;
+        // the first backwards-stamped publication physically reanchors it.
+        assert_eq!(store.retained_frames(), 2);
 
         store.publish(3, t0);
         store.publish(4, t1);
