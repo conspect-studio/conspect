@@ -327,9 +327,23 @@ impl Recorder {
         root: &Path,
         settings: &IsoRecording,
     ) -> Result<Self, String> {
-        if !matches!(source.kind, multiview_config::SourceKind::Hls { .. })
-            || !settings.container.is_default()
+        let multiview_config::SourceKind::Hls { url, .. } = &source.kind else {
+            return Err("HEVC recording requires HLS".into());
+        };
+        // The encoder sees this URL in argv. Never pass userinfo or signed queries.
+        if !url.starts_with("https://")
+            || url.contains(['@', '?', '#', '\\'])
+            || url.chars().any(char::is_whitespace)
         {
+            return Err("HEVC needs a public HTTPS playlist without credentials".into());
+        }
+        if settings.retention.keep_duration_seconds.is_none()
+            || settings.retention.keep_size_gib.is_some()
+            || settings.retention.max_segments.is_some()
+        {
+            return Err("HEVC requires duration-only retention".into());
+        }
+        if !settings.container.is_default() {
             return Err("HEVC recording requires HLS and Matroska".into());
         }
         Self::start_inner(&source.id, root, settings, Some(source.clone()))

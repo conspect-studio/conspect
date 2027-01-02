@@ -4,6 +4,28 @@ use super::*;
 use multiview_config::recording::{DiskPolicy, RetentionPolicy, SegmentPolicy};
 use std::process::Command;
 
+#[test]
+fn hevc_expiry_preserves_locks_other_files_and_newest() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("news");
+    std::fs::create_dir(&folder).unwrap();
+    let take = |name: &str, age: u64| {
+        let path = folder.join(name);
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(age))
+            .unwrap();
+        path
+    };
+    let expired = take("news_1800000000000_20270101T000000Z_000001.mkv", 300);
+    let locked = take("news_1800000000000_20270101T000100Z_000001.mkv", 240);
+    std::fs::File::create(locked.with_extension("mkv.lock")).unwrap();
+    let newest = take("news_1800000000000_20270101T000200Z_000001.mkv", 180);
+    let other = take("personal.mkv", 360);
+    prune_hevc(&folder, 120);
+    assert!(!expired.exists());
+    assert!(locked.exists() && newest.exists() && other.exists());
+}
+
 /// `seconds` of picture and two sound tracks as MPEG-TS that starts at `from`.
 fn clip(path: &Path, seconds: u32, from: u32) {
     let made = Command::new("ffmpeg")

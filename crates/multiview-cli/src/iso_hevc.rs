@@ -151,7 +151,7 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
                             let _ = std::io::Write::write_all(stdin, b"q\n");
                             let _ = std::io::Write::flush(stdin);
                         }
-                        let deadline = Instant::now() + Duration::from_secs(2);
+                        let deadline = Instant::now() + Duration::from_millis(750);
                         while Instant::now() < deadline {
                             if matches!(child.try_wait(), Ok(Some(_))) {
                                 break;
@@ -237,7 +237,7 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
                                 }
                                 next_prune = Instant::now() + RETENTION_CHECK;
                             }
-                            std::thread::sleep(Duration::from_secs(1));
+                            wait_or_stop(&shared, Duration::from_secs(1));
                         }
                         Err(_) => {
                             let _ = child.kill();
