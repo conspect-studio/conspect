@@ -134,7 +134,11 @@ impl Recordings {
         if !supported(&source.kind) {
             return Err("this kind of source cannot be recorded yet".to_owned());
         }
-        Recorder::start(&source.id, root, settings)
+        if settings.hevc {
+            Recorder::start_hevc(source, root, settings)
+        } else {
+            Recorder::start(&source.id, root, settings)
+        }
     }
 }
 
@@ -184,8 +188,13 @@ impl SourceRecorder for Recordings {
         }
         match started {
             Ok(recorder) => {
-                let lease = crate::source_demand::installed_control_demand()
-                    .and_then(|demand| demand.session_lease(&source.id, "recording"));
+                // HEVC owns its HLS connection. Do not wake an unused layout decoder.
+                let lease = if source.iso.as_ref().is_some_and(|iso| iso.hevc) {
+                    None
+                } else {
+                    crate::source_demand::installed_control_demand()
+                        .and_then(|demand| demand.session_lease(&source.id, "recording"))
+                };
                 entries.insert(
                     source.id.clone(),
                     Entry::Running {
