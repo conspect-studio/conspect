@@ -620,6 +620,13 @@ fn next_layout_pts(tick: AuxTick, clock: &OutputClock) -> MediaTime {
     clock.pts_at(tick.index.saturating_add(1))
 }
 
+/// Retain only the M/E output history Program may still sample. At tick T,
+/// preserve the existing picture stamped at T; the next publication is
+/// future-stamped at T+1 and cannot be selected by Program at T.
+fn prune_layout_history(store: &TileStore<Nv12Image>, tick: AuxTick, clock: &OutputClock) {
+    let _ = store.prune_through(clock.pts_at(tick.index));
+}
+
 /// Resolve a source id to its store. Must see sources added at runtime and must
 /// never take a lock the clock holds (the pipeline passes a closure over the
 /// catalogue `SwapCell`).
@@ -712,6 +719,7 @@ pub struct AuxInputs {
 }
 
 #[cfg(test)]
+/// Deterministic test gate around clean M/E store publication.
 pub struct MePublishGate {
     before: std::sync::mpsc::Sender<()>,
     before_ack: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
@@ -1845,6 +1853,7 @@ impl AuxState {
                     if let Some(gate) = &inputs.me_publish_gate {
                         assert!(gate.wait_before(), "test released pre-publish gate");
                     }
+                    prune_layout_history(store, tick, &inputs.output_clock);
                     store.publish_arc(
                         Arc::clone(&frame),
                         next_layout_pts(tick, &inputs.output_clock),
@@ -2007,6 +2016,7 @@ impl AuxState {
             if let Some(gate) = &inputs.me_publish_gate {
                 assert!(gate.wait_before(), "test released pre-publish gate");
             }
+            prune_layout_history(&entry.store, tick, &inputs.output_clock);
             entry
                 .store
                 .publish_arc(picture, next_layout_pts(tick, &inputs.output_clock));
@@ -3196,6 +3206,87 @@ mod tests {
         let _ = program_store.read_at(tick(depth + 1).pts);
         state.tick(&inputs, tick(depth + 1));
         assert_eq!(feed.slot.latest.load().unwrap().tick, depth + 1);
+    }
+
+    #[test]
+    fn unselected_me_layout_recycles_without_reader_and_reattaches_on_exact_ticks() {
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        let stores_cam = Arc::clone(&cam);
+        let stores: StoreLookup =
+            Arc::new(move |id| (id == "cam").then(|| Arc::clone(&stores_cam)));
+        let store = Arc::new(TileStore::<Nv12Image>::with_defaults("layout:wall"));
+        let set: MeLayoutComposeSet = Arc::new(SwapCell::from_pointee(vec![MeLayoutCompose {
+            key: Arc::from("layout:wall"),
+            body: wall_body(1, vec![cell(0., 0., 1., 1., "cam")]),
+            store: Arc::clone(&store),
+        }]));
+        let (tx, rx) = aux_tick_channel();
+        tx.me_layout_flag().store(true, Ordering::Release);
+        let inputs = AuxInputs {
+            rx,
+            dropped: Arc::default(),
+            feeds: Arc::new(SwapCell::from_pointee(Vec::new())),
+            stores,
+            preview_selection: None,
+            canvas: canvas(),
+            layout_canvas: crate::aux_layout::LayoutCanvasSpec {
+                width: 1920,
+                height: 1080,
+                color: CanvasColor::default(),
+                background: [16, 128, 128],
+            },
+            program_lateness: None,
+            cadence: Rational::new(25, 1),
+            output_clock: OutputClock::new(Rational::new(25, 1)).unwrap(),
+            tick_ns: 0,
+            me_layouts: Some(Arc::clone(&set)),
+            #[cfg(feature = "overlay")]
+            overlays: None,
+            me_publish_gate: None,
+        };
+        let mut state = AuxState::default();
+        let clock = OutputClock::new(Rational::new(25, 1)).unwrap();
+        for index in 0..12_u64 {
+            cam.publish(
+                Nv12Image::solid(1920, 1080, 40 + index as u8, 128, 128, canvas().color).unwrap(),
+                clock.pts_at(index),
+            );
+            state.tick(
+                &inputs,
+                AuxTick {
+                    index,
+                    pts: clock.pts_at(index),
+                },
+            );
+            assert_eq!(
+                store.retained_frames(),
+                (index + 1).min(2) as usize,
+                "no-reader ring at tick {index}"
+            );
+        }
+
+        // Reattach Program after the no-reader run: its T read stays on the
+        // prior layout and T+1 observes the newly published layout picture.
+        let program_t = store.read_at(clock.pts_at(12)).frame().unwrap().clone();
+        cam.publish(
+            Nv12Image::solid(1920, 1080, 235, 128, 128, canvas().color).unwrap(),
+            clock.pts_at(12),
+        );
+        state.tick(
+            &inputs,
+            AuxTick {
+                index: 12,
+                pts: clock.pts_at(12),
+            },
+        );
+        assert_eq!(
+            store.read_at(clock.pts_at(12)).frame().unwrap().y_plane()[0],
+            program_t.y_plane()[0]
+        );
+        assert_eq!(
+            store.read_at(clock.pts_at(13)).frame().unwrap().y_plane()[0],
+            235
+        );
     }
 
     fn layout_preview_fixture() -> (AuxInputs, AuxFeed, MeLayoutComposeSet) {
