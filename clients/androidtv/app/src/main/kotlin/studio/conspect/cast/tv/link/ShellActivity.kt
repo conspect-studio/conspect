@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import studio.conspect.cast.tv.live.service.LiveService
 
 /**
  * Phone/tablet launcher shell (and, by explicit component, the TV shell). Local state only: there is no network,
@@ -46,9 +47,85 @@ open class ShellActivity : Activity() {
             onOfflineSetup = {
                 // Never forward launch extras, deep links or grants to the private setup screen.
                 startActivity(Intent().setClassName(this, "$packageName.iso.ui.IsoActivity"))
-            }) { dispatch(it) }
+            }, onSignIn = { startActivity(Intent(this, studio.conspect.cast.tv.live.ui.AccountActivity::class.java)) }) { dispatch(it) }
         setContentView(screen.root)
         draw()
+        if (!resumeIfTapped(intent) && savedInstanceState == null) openExistingBroadcast()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        when (liveLaunchRoute(intent.action)) {
+            LiveLaunchRoute.EXISTING_BROADCAST -> openExistingBroadcast()
+            LiveLaunchRoute.RESUME, LiveLaunchRoute.SIGN_IN_RESUME -> resumeIfTapped(intent)
+        }
+    }
+
+    private fun savedLiveIntent() = try {
+        studio.conspect.cast.tv.live.service.LiveIntentStore(LiveService.intentFile(this)).load()
+    } catch (e: Exception) {
+        android.util.Log.w("LiveStorage", "notification intent read failed: ${e.javaClass.simpleName}")
+        null
+    }
+
+    /** An interruption tap opens the screen. Only Go live starts a new broadcast. */
+    private fun resumeIfTapped(i: Intent?): Boolean {
+        if (liveLaunchRoute(i?.action) == LiveLaunchRoute.SIGN_IN_RESUME) {
+            // Session lost and sign-in refused: open the live screen for the running broadcast with sign-in asked.
+            // After sign-in, LiveConnection.signedIn() renews the session and the held legs resume by themselves
+            // (same destination, no second tap). The ISO never stopped.
+            i?.action = null
+            val kept = savedLiveIntent() ?: return true
+            startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
+                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, kept.engineId)
+                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, kept.objectId)
+                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, kept.destination)
+                .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_SIGN_IN, true))
+            return true
+        }
+        if (liveLaunchRoute(i?.action) != LiveLaunchRoute.RESUME) return false
+        i?.action = null
+        val kept = savedLiveIntent() ?: return true
+        val interrupted = !LiveService.activeBroadcast
+        fun openLive() = startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_INTERRUPTED, interrupted)
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, kept.engineId)
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, kept.objectId)
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, kept.destination))
+        // A generic interruption alert is not consent to restart capture, even after a fresh connection.
+        if (interrupted) {
+            runCatching {
+                studio.conspect.cast.tv.live.service.OutcomeStore(LiveService.outcomeFile(this))
+                    .record(studio.conspect.cast.tv.live.service.OutcomeRecord.afterDeath(
+                        studio.conspect.cast.tv.live.service.Outcome.INTERRUPTED, kept, kept.aliveAtMs))
+            }
+            runCatching { startService(Intent(this, LiveService::class.java)
+                .setAction(LiveService.ACTION_LATE_TAP).putExtra("interruptedStart", kept.startedAtMs)) }
+        }
+        openLive()
+        return true
+    }
+
+    // Bringing the task forward need not deliver a new intent. Back from Live must not bounce straight back in.
+    override fun onResume() {
+        super.onResume()
+        if (showReturn != LiveService.activeBroadcast) draw()
+    }
+
+    private var showReturn = false
+
+    /** The ordinary live-notification/launcher route only reveals the running broadcast; it never starts media. */
+    internal fun openExistingBroadcast(): Boolean {
+        if (!LiveService.activeBroadcast) return false
+        val kept = LiveService.activeIntent ?: try {
+            studio.conspect.cast.tv.live.service.LiveIntentStore(LiveService.intentFile(this)).load()
+        } catch (_: Exception) { null } ?: return false
+        startActivity(Intent(this, studio.conspect.cast.tv.live.ui.LiveActivity::class.java)
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_ENGINE, kept.engineId)
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_OBJECT, kept.objectId)
+            .putExtra(studio.conspect.cast.tv.live.ui.LiveActivity.EXTRA_DESTINATION, kept.destination))
+        return true
     }
 
     private fun draw() {
@@ -61,7 +138,10 @@ open class ShellActivity : Activity() {
             dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
             unregisterBack = { dispatcher.unregisterOnBackInvokedCallback(callback) }
         }
-        screen.render(state, inApproval)
+        showReturn = LiveService.activeBroadcast
+        screen.render(state, inApproval, onReturn = if (showReturn) {
+            { if (!openExistingBroadcast()) draw() }
+        } else null)
     }
 
     private fun clearApprovalBack() {

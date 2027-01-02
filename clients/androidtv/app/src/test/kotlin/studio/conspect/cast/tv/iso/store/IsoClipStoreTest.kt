@@ -27,7 +27,8 @@ class IsoClipStoreTest {
     @Test fun privateUntilPublishedThenExportsExactBytesAndDeletes() {
         val library = store()
         val take = library.reserve(false, 10)
-        assertTrue(take.file.toPath().startsWith(temp.root.toPath()))
+        // The store returns canonical paths; the JVM temp root can have a symlinked ancestor.
+        assertTrue(take.file.toPath().startsWith(temp.root.canonicalFile.toPath()))
         assertEquals("mp4", take.file.extension)
         take.file.writeText("silent")
         assertTrue(library.list().isEmpty())
@@ -104,6 +105,27 @@ class IsoClipStoreTest {
         assertEquals(listOf(bad.id), recovering.incompleteIds())
         assertEquals("silent", stalled.file.readText())
         assertEquals(stalled.id, store().recover().single().id)
+    }
+
+    @Test fun aFailedRepairKeepsThePendingTakeForTheNextRecovery() {
+        val take = store().reserve(true, 10)
+        take.file.writeText("audio")
+        var validations = 0
+        val failing = IsoClipStore(temp.root, repairMedia = { throw IOException("transient repair failure") }) { _, _ ->
+            validations++
+            true
+        }
+        assertThrows(IOException::class.java) { failing.publish(take.id, IsoClipStore.Status.INTERRUPTED) }
+        assertTrue(failing.recover().isEmpty())
+        assertEquals(0, validations)
+        assertEquals("audio", take.file.readText())
+        assertTrue(failing.list().isEmpty())
+        assertTrue(failing.incompleteIds().isEmpty())
+        val retried = store().recover().single()
+        assertEquals(take.id, retried.id)
+        assertEquals(true, retried.microphone)
+        assertEquals(IsoClipStore.Status.RECOVERED, retried.status)
+        assertEquals("audio", store().playbackFile(take.id).readText())
     }
 
     @Test fun interruptedTakesRetainStatusAndMediaAcrossRestarts() {
@@ -208,5 +230,23 @@ class IsoClipStoreTest {
             assertThrows(IllegalArgumentException::class.java) { library.playbackFile(id) }
         }
         assertEquals("silent", outside.readText())
+    }
+
+    /** #1070 (lead): a live take killed mid-write is cut to its last whole fragment and published as recovered. */
+    @Test fun aTornFragmentedTakeIsCutBackAndPublishedAsRecovered() {
+        fun box(type: String, payload: Int) = java.nio.ByteBuffer.allocate(8 + payload).apply { putInt(8 + payload); put(type.toByteArray()) }.array()
+        val whole = box("ftyp", 8) + box("moov", 8 + 8).also { m ->
+            // moov { mvex {} }: the fragmented-movie marker the scan looks for.
+            java.nio.ByteBuffer.wrap(m, 8, 8).apply { putInt(8); put("mvex".toByteArray()) }
+        } + box("moof", 16) + box("mdat", 100) + box("moof", 16) + box("mdat", 100)
+        val torn = whole + box("moof", 16) + box("mdat", 4000).copyOf(300)
+        var validated: Long = -1
+        val library = IsoClipStore(temp.root) { file, _ -> validated = file.length(); true }
+        val take = library.reserve(true, 10)
+        take.file.writeBytes(torn)
+        val recovered = IsoClipStore(temp.root) { file, _ -> validated = file.length(); true }.recover().single()
+        assertEquals(IsoClipStore.Status.RECOVERED, recovered.status)
+        assertEquals(whole.size.toLong(), validated)
+        assertEquals(whole.size.toLong(), recovered.bytes)
     }
 }

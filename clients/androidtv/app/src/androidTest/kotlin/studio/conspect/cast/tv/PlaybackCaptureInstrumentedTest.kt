@@ -2,6 +2,7 @@ package studio.conspect.cast.tv
 
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.os.Bundle
 import androidx.media3.common.C
 import androidx.media3.common.Player
@@ -14,15 +15,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.net.URL
+import java.security.KeyStore
+import java.security.cert.CertificateFactory
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.TrustManagerFactory
 
 /**
  * Evidence harness for the playback and track-menu screenshots (#848). Driven only by scripts/ci_capture.py, which is
  * why smoke's `-e class` never runs it and its expected test count stays 2.
  *
- * It drives the real [MainActivity] and the real [PlaybackSession] HLS path against a synthetic feed on the device's
- * own loopback (`adb reverse`), with no change to production code: it hands the session a [ParsedLoad] the way the
- * Cast LOAD callback would, which a debug build lets it do over cleartext 127.0.0.1 only. That replaces the Cast
- * sender, the engine and the https LOAD check, so this is NOT end-to-end Cast sender proof.
+ * Runs the real non-debug receiver against a synthetic HTTPS feed over adb reverse. The test uses the real LOAD URL
+ * parser but does not invoke the Cast callback. Only this instrumented process trusts this run's fixture certificate.
+ * This is not end-to-end Cast sender proof.
  *
  * Each `sendStatus` is a hand-off to the host script, which takes the screenshot and sends the real TV key (MENU, then
  * D-pad) through `adb shell input`. This test only observes the effect: window focus moves to the track dialog, and
@@ -32,17 +39,6 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class PlaybackCaptureInstrumentedTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
-
-    companion object {
-        const val ACK_FILE = "capture-ack"
-    }
-
-    /** In the debug TARGET app's private files (studio.conspect.cast.tv): the host reaches it with `run-as` on that package. */
-    private fun ackFile(): java.io.File {
-        val dir = instrumentation.targetContext.filesDir
-        dir.mkdirs()
-        return java.io.File(dir, ACK_FILE)
-    }
 
     private fun status(phase: String, vararg extra: Pair<String, String>) {
         val b = Bundle()
@@ -117,10 +113,51 @@ class PlaybackCaptureInstrumentedTest {
         waitFor("every MainActivity to be destroyed", 30) { onMain { mainActivitiesOnMain().isEmpty() } }
     }
 
-    private fun awaitAck() {
-        val ack = ackFile()
-        waitFor("the host's capture acknowledgement", 120) { ack.exists() }
-        ack.delete()
+    private fun fixtureResponse(url: String, timeoutMs: Int = 10_000): Int {
+        val c = URL(url).openConnection() as HttpsURLConnection
+        try {
+            c.connectTimeout = timeoutMs
+            c.readTimeout = timeoutMs
+            c.instanceFollowRedirects = false
+            return c.responseCode
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    private fun awaitAck(base: String, n: Int) {
+        waitFor("the host's capture acknowledgement $n", 120) {
+            try {
+                fixtureResponse("${base}ack-$n", timeoutMs = 3_000) == 204
+            } catch (_: java.net.SocketTimeoutException) {
+                false
+            }
+        }
+    }
+
+    private fun withFixtureTrust(certificate: String, master: String, capture: () -> Unit) {
+        val rejected = runCatching { fixtureResponse(master) }.exceptionOrNull()
+        assertTrue(
+            if (rejected == null) "fixture TLS unexpectedly trusted before the test"
+            else "fixture TLS probe failed before certificate verification: ${rejected.javaClass.simpleName}",
+            rejected is SSLHandshakeException,
+        )
+        val decoded = android.util.Base64.decode(certificate, android.util.Base64.DEFAULT)
+        val cert = CertificateFactory.getInstance("X.509").generateCertificate(decoded.inputStream())
+        val keys = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+            load(null)
+            setCertificateEntry("local-playback-fixture", cert)
+        }
+        val managers = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(keys) }
+        val tls = SSLContext.getInstance("TLS").apply { init(null, managers.trustManagers, null) }
+        val previous = HttpsURLConnection.getDefaultSSLSocketFactory()
+        try {
+            HttpsURLConnection.setDefaultSSLSocketFactory(tls.socketFactory)
+            assertEquals("fixture TLS health check failed", 200, fixtureResponse(master))
+            capture()
+        } finally {
+            HttpsURLConnection.setDefaultSSLSocketFactory(previous)
+        }
     }
 
     private fun advancing(p: ExoPlayer): Pair<Snapshot, Snapshot> {
@@ -222,13 +259,22 @@ class PlaybackCaptureInstrumentedTest {
 
     @Test
     fun playsTheSyntheticFeedOpensTheTrackMenuAndSwitchesAudio() {
+        val flags = instrumentation.targetContext.applicationInfo.flags
+        assertEquals("playback capture requires the non-debug APK", 0, flags and ApplicationInfo.FLAG_DEBUGGABLE)
+        assertTrue("release cleartext policy must remain off",
+            !android.security.NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted("127.0.0.1"))
         val port = requireNotNull(args().getString("feedPort")).toInt()
+        require(port in 1..65535)
         val token = requireNotNull(args().getString("feedToken"))
-        val load = ParsedLoad("http://127.0.0.1:$port", token) // the debug network config allows this host only
+        val certificate = requireNotNull(args().getString("feedCertificate"))
+        val base = "https://127.0.0.1:$port/cast/$token/"
+        val load = checkNotNull(LoadUrl.parse(base + "master.m3u8")) { "fixture LOAD URL rejected" }
+        withFixtureTrust(certificate, load.masterUrl) { capture(load, base) }
+    }
 
-        ackFile().delete() // a stale acknowledgement never counts
-        var started = startPlaying(load)
+    private fun capture(load: ParsedLoad, base: String) {
         try {
+            var started = startPlaying(load)
             var p = started.player
             var activity = started.activity
             val (first, second) = advancing(p)
@@ -265,9 +311,8 @@ class PlaybackCaptureInstrumentedTest {
                 "position_ms_at_switch" to "${atSwitch.positionMs}", "position_ms" to "${after.positionMs}",
                 "frames_at_switch" to "${atSwitch.rendered}", "frames" to "${after.rendered}",
             )
-            // The activity stays open until the host has taken its screenshot and touched the acknowledgement file
-            // (`run-as` the debug target package), or 120 s pass. Nothing here is read from the app or the network.
-            awaitAck()
+            // The activity stays open until the host has taken its screenshot and acknowledged through the feed.
+            awaitAck(base, 1)
 
             // Reopened after the Spanish switch: the menu must show the new selection and the audio must stay Spanish.
             waitFor("the reopened track menu to take window focus", 180) { !onMain { activity.hasWindowFocus() } }
@@ -278,7 +323,7 @@ class PlaybackCaptureInstrumentedTest {
             status("menu-closed")
 
             // The host raises the font scale (a configuration change recreates the activity), then acknowledges.
-            awaitAck()
+            awaitAck(base, 2)
             // The font change itself recreates the activity: finish every MainActivity instance (the stale reference and
             // its recreated successor), wait until none is left, then start a clean one at the new scale.
             finishAllMainActivities()
@@ -297,7 +342,7 @@ class PlaybackCaptureInstrumentedTest {
             status("menu-open-enlarged", *footerState()) // before any scroll: the footer must count the hidden rows
             // The host walks DOWN to the end and acknowledges; the exact final Spanish subtitle row is then measured
             // against its scroll viewport and footer with real view bounds, and reported for the host's screenshot.
-            awaitAck()
+            awaitAck(base, 3)
             val fit = lastRowFit()
             status(
                 "last-row",
@@ -308,7 +353,7 @@ class PlaybackCaptureInstrumentedTest {
                 *footerState(), // after the scroll to the end: the footer must be gone
             )
             // The host captures, closes the dialog with BACK and acknowledges.
-            awaitAck()
+            awaitAck(base, 4)
         } finally {
             runCatching { finishAllMainActivities() }
         }

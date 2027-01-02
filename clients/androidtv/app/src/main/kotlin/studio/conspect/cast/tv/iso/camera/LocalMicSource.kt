@@ -256,7 +256,7 @@ internal class LocalMicSource private constructor(
             finished: (IsoReason, Boolean) -> Unit): LocalMicSource {
             val source = LocalMicSource(context.applicationContext, foreground, withIso, withLive, finished)
             source.buffer.allowed() // Latch denial even if access changes before worker dispatch.
-            Thread(source::run, "local-mic").start()
+            Thread({ android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO); source.run() }, "local-mic").start()
             return source
         }
     }

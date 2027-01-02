@@ -144,7 +144,7 @@ jobs:
             monitorwall:
               - '{crates/multiview-cli/src/monitor_wall.rs,crates/multiview-cli/src/output_window_registry.rs,crates/multiview-cli/src/whep.rs,crates/multiview-webrtc/src/whep_egress.rs,crates/multiview-webrtc/src/transport/**,.github/workflows/ci.yml}'
             androidtv:
-              - '{clients/androidtv/**,docs/contracts/android-app/**,.github/workflows/ci.yml,.github/workflows/android-release.yml}'
+              - '{clients/androidtv/**,docs/contracts/android-app/**,.github/workflows/ci.yml,.github/workflows/android-release.yml,.github/workflows/android-tv-capture.yml}'
 
   lint:
     name: fmt + clippy
@@ -2420,6 +2420,10 @@ jobs:
               exit 1
             }
           done
+          test -x "$ANDROID_HOME/build-tools/36.0.0/zipalign" || {
+            echo 'Android Build Tools 36.0.0 lacks an executable zipalign' >&2
+            exit 1
+          }
       - name: Restore Android Gradle dependencies
         id: android-gradle-cache
         uses: actions/cache/restore@v6
@@ -2429,6 +2433,11 @@ jobs:
             ~/.gradle/wrapper
           key: gradle-androidtv-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('clients/androidtv/**/*.gradle*', 'clients/androidtv/gradle/libs.versions.toml', 'clients/androidtv/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: gradle-androidtv-deps-v1-${{ runner.os }}-${{ runner.arch }}-
+      # Seconds, before Gradle: resource text aapt2 rejects and R references that do not exist.
+      - name: Android resource check
+        run: |
+          python3 -B scripts/check_android_resources.py app/src
+          python3 -B -m unittest discover -s scripts -p 'test_check_android_resources.py' -v
       # Host-only FFmpeg fixtures; nothing is bundled or linked into the app.
       - name: Android ISO host checks
         run: |
@@ -2442,7 +2451,16 @@ jobs:
               raise SystemExit(1)
           PY
       - name: assemble, unit tests, lint
-        run: ./gradlew --no-daemon assembleDebug testDebugUnitTest lint
+        run: |
+          python3 -B -m unittest discover -s scripts -p 'test_ci_capture.py' -v
+          python3 -B -m unittest discover -s scripts -p 'test_playback_https.py' -v
+          python3 -B -m unittest discover -s scripts -p 'test_gradle_retry.py' -v
+          python3 -B -m unittest discover -s scripts -p 'test_ci_capture_shell.py' -v
+          python3 -B -m unittest discover -s scripts -p 'test_emulator_smoke.py' -v
+          python3 -B -m unittest discover -s scripts -p 'test_replay_moq_artifacts.py' -v
+          python3 -B -m unittest discover -s scripts -p 'test_ci_moq_probe.py' -q
+          # Compile the device probes in this job; only the opt-in capture job runs them on an emulator.
+          python3 -B scripts/gradle_retry.py ./gradlew --no-daemon assembleDebug assembleDebugAndroidTest testDebugUnitTest lint
       # Save a successful debug build's dependencies from main, never from a PR merge ref.
       - name: Save Android Gradle dependencies from main
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.android-gradle-cache.outputs.cache-hit != 'true'
@@ -2452,12 +2470,37 @@ jobs:
             ~/.gradle/caches/modules-2
             ~/.gradle/wrapper
           key: ${{ steps.android-gradle-cache.outputs.cache-primary-key }}
-      # Upload before the reproducibility check below, whose `clean` deletes the debug APK.
+      # Upload both APKs before the reproducibility check below, whose `clean` deletes them.
+      - name: Check 16 KB native library ZIP alignment in the debug APK
+        run: '"$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 app/build/outputs/apk/debug/app-debug.apk'
+      - name: Check 64-bit ELF load alignment in the debug APK
+        run: |
+          python3 -B -m unittest discover -s scripts -p test_check_elf_alignment.py
+          python3 -B scripts/check_elf_alignment.py app/build/outputs/apk/debug/app-debug.apk
+      - name: Record APK build revision and digests
+        run: |
+          revision=$(git rev-parse HEAD)
+          # Use the transfer filenames expected by emulator_smoke.py verify.
+          app=$(cd app/build/outputs/apk/debug && sha256sum app-debug.apk)
+          tests=$(cd app/build/outputs/apk/androidTest/debug && sha256sum app-debug-androidTest.apk)
+          # Keep the original checksums accessible in downloaded job logs too.
+          printf 'Built revision: %s\n%s\n%s\n' "$revision" "$app" "$tests"
+          {
+            printf '### Android smoke APKs\n\nBuilt revision: `%s`\n\n' "$revision"
+            printf '```text\n%s\n%s\n```\n' "$app" "$tests"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload the debug APK
         uses: actions/upload-artifact@v7
         with:
           name: conspect-cast-tv-debug.apk
           path: clients/androidtv/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload the matching debug instrumentation APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: conspect-cast-tv-debug-androidTest.apk
+          path: clients/androidtv/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           if-no-files-found: error
           retention-days: 14
       # ADR-0115 slice 0: release identity, manifest allowlist and idempotent publisher against a fake Play.
@@ -2468,8 +2511,16 @@ jobs:
         run: |
           ./gradlew --no-daemon -q -PconspectVersionCode=100001001 -PconspectVersionName=0.1.1 bundleRelease
           python3 -B scripts/inspect_iso_manifest.py < app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml
+          python3 -B scripts/check_elf_alignment.py app/build/outputs/bundle/release/app-release.aab
           a="$(sha256sum app/build/outputs/bundle/release/app-release.aab | cut -d' ' -f1)"
           ./gradlew --no-daemon -q --no-build-cache -PconspectVersionCode=100001001 -PconspectVersionName=0.1.1 clean bundleRelease
           python3 -B scripts/inspect_iso_manifest.py < app/build/intermediates/merged_manifest/release/processReleaseMainManifest/AndroidManifest.xml
           b="$(sha256sum app/build/outputs/bundle/release/app-release.aab | cut -d' ' -f1)"
           echo "a=$a b=$b"; [ "$a" = "$b" ]
+      - name: Retain the checked unsigned bundle for qualification
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-qualification-unsigned-${{ github.sha }}
+          path: clients/androidtv/app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          retention-days: 7

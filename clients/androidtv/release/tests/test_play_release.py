@@ -64,9 +64,8 @@ class FakePlay:
         merged = {**self.bundles, **self.edits[edit]["uploads"]}
         return [{"versionCode": c, "sha256": s} for c, s in merged.items()]
 
-    def bundles_upload(self, edit, aab):
+    def bundles_upload(self, edit, data):
         self.calls.append("upload")
-        data = aab.read_bytes()
         code = int(data.split(b"code=")[1].split(b"\n")[0])
         resp = {"versionCode": code, "sha256": hashlib.sha256(data).hexdigest()}
         if self.upload_override:
@@ -124,7 +123,8 @@ class Base(unittest.TestCase):
         self.digest = hashlib.sha256(self.aab.read_bytes()).hexdigest()
         self.boot_code, _ = pr.version_for_tag("android/v0.1.0")
         self.ledger.put(
-            {"package": PKG, "versionCode": self.boot_code, "sha256": "0" * 64, "tag": "android/v0.1.0", "state": "committed", "bootstrap": True, "verified": True}
+            {"package": PKG, "versionCode": self.boot_code, "sha256": "0" * 64, "tag": "android/v0.1.0", "state": "committed", "bootstrap": True, "verified": True,
+             "tracks": ["qa", "tv:qa"], "tvSameCode": "accepted"}
         )
 
     def tearDown(self):
@@ -197,9 +197,10 @@ class ManifestContract(unittest.TestCase):
     def load(self, **changes):
         raw = json.loads((FIXTURES / "manifest-v0.1.1.json").read_text())
         raw.update(changes)
-        p = Path(tempfile.mkdtemp()) / "m.json"
-        p.write_text(json.dumps(raw))
-        return pr.Manifest.load(p)
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory) / "m.json"
+            p.write_text(json.dumps(raw))
+            return pr.Manifest.load(p)
 
     def test_production_track_refused(self):
         for tracks in (["production"], ["qa", "tv:production"], ["beta"], ["tv:beta"]):
@@ -217,8 +218,8 @@ class ManifestContract(unittest.TestCase):
     def test_foreign_package_refused(self):
         with self.assertRaises(pr.Refused):
             self.load(package="com.example.other")
-        with self.assertRaises(pr.Refused):
-            pr.Ledger(Path(tempfile.mkdtemp())).get("../../etc", 1)
+        with tempfile.TemporaryDirectory() as directory, self.assertRaises(pr.Refused):
+            pr.Ledger(Path(directory)).get("../../etc", 1)
 
     def test_tag_mismatch_refused(self):
         with self.assertRaises(pr.Refused):
@@ -230,6 +231,31 @@ class ManifestContract(unittest.TestCase):
 
 
 class Publish(Base):
+    def test_refuses_verified_but_uncommitted_bootstrap_before_play_calls(self):
+        ledger = pr.Ledger(self.dir / "uncommitted")
+        ledger.put({**self.ledger.get(PKG, self.boot_code), "state": "uploaded"})
+        play = self.boot_play()
+        with self.assertRaisesRegex(pr.Refused, "bootstrap.*committed"):
+            pr.publish(self.manifest, self.aab, ledger, play)
+        self.assertEqual(play.calls, [])
+
+    def test_refuses_incomplete_bootstrap_evidence_before_play_calls(self):
+        cases = ((None, None), (["qa"], "accepted"), (["qa", "tv:qa"], "shared-track"),
+                 (["qa", "tv:qa"], None))
+        for index, (tracks, acceptance) in enumerate(cases):
+            with self.subTest(tracks=tracks, acceptance=acceptance):
+                ledger = pr.Ledger(self.dir / f"incomplete-{index}")
+                row = {**self.ledger.get(PKG, self.boot_code), "tracks": tracks}
+                if acceptance is None:
+                    del row["tvSameCode"]
+                else:
+                    row["tvSameCode"] = acceptance
+                ledger.put(row)
+                play = self.boot_play()
+                with self.assertRaisesRegex(pr.Refused, "bootstrap.*both tracks"):
+                    pr.publish(self.manifest, self.aab, ledger, play)
+                self.assertEqual(play.calls, [])
+
     def test_requires_bootstrap_row(self):
         empty = pr.Ledger(self.dir / "empty")
         with self.assertRaises(pr.Refused):
@@ -248,6 +274,36 @@ class Publish(Base):
         # A disposable edit reads halted status (only visible in edits.tracks); it is deleted, never committed.
         self.assertEqual(play.calls.count("edit_insert"), play.calls.count("edit_delete"))
         self.assertEqual(play.calls.count("edit_insert"), 0)  # committed ledger + converged summary: edit-free
+
+    def test_bundle_changed_before_upload_is_refused_without_ledger_intent(self):
+        play = self.boot_play()
+        original = play.bundles_list
+
+        def list_and_change(edit):
+            self.aab.write_bytes(self.aab.read_bytes() + b"changed")
+            return original(edit)
+
+        play.bundles_list = list_and_change
+        with self.assertRaisesRegex(pr.Refused, "signed bundle changed"):
+            pr.publish(self.manifest, self.aab, self.ledger, play)
+        self.assertEqual(play.writes(), [])
+        self.assertIsNone(self.ledger.get(PKG, self.code))
+
+    def test_upload_uses_verified_bytes_after_recording_ledger_intent(self):
+        play = self.boot_play()
+        put = self.ledger.put
+
+        def put_and_change(row):
+            put(row)
+            if row["state"] == "uploading":
+                self.aab.write_bytes(b"different bundle")
+
+        self.ledger.put = put_and_change
+        out = pr.publish(self.manifest, self.aab, self.ledger, play)
+        self.assertEqual(out.status, "published")
+        self.assertEqual(self.aab.read_bytes(), b"different bundle")
+        self.assertEqual(play.bundles[self.code], self.digest)
+        self.assertEqual(self.ledger.get(PKG, self.code)["sha256"], self.digest)
 
     def test_adopts_existing_bundle_without_reupload(self):
         play = self.boot_play()
@@ -287,6 +343,29 @@ class Publish(Base):
         play.calls.clear()
         again = pr.publish(self.manifest, self.aab, self.ledger, play)
         self.assertEqual((again.status, play.writes()), ("noop", []))
+
+    def test_final_ledger_refusal_recovers_without_a_second_play_commit(self):
+        play = self.boot_play()
+        put = self.ledger.put
+
+        def refuse_commit(row):
+            if row["state"] == "committed":
+                raise pr.Refused("ledger push refused")
+            put(row)
+
+        self.ledger.put = refuse_commit
+        with self.assertRaisesRegex(pr.Refused, "ledger push refused"):
+            pr.publish(self.manifest, self.aab, self.ledger, play)
+        self.assertEqual(play.calls.count("commit"), 1)
+        self.assertEqual(self.ledger.get(PKG, self.code)["state"], "uploaded")
+
+        self.ledger.put = put
+        play.calls.clear()
+        out = pr.publish(self.manifest, self.aab, self.ledger, play)
+        self.assertEqual((out.status, play.writes()), ("noop", []))
+        self.assertTrue(out.evidence["ledgerRecovered"])
+        self.assertEqual(self.ledger.get(PKG, self.code)["sha256"], self.digest)
+        self.assertEqual(self.ledger.get(PKG, self.code)["state"], "committed")
 
     def test_live_but_ledger_lost_recovers_without_writes(self):
         play = self.boot_play()
@@ -350,6 +429,94 @@ class Publish(Base):
         other = self.dir / "resigned.aab"
         other.write_bytes(self.aab.read_bytes() + b"new-timestamped-signature\n")
         return other
+
+    def test_live_recovery_rejects_malformed_unsigned_identity_before_play_reads(self):
+        play = self.boot_play()
+        unsigned = "1" * 64
+        pr.publish(self.manifest, self.aab, self.ledger, play, unsigned_sha256=unsigned)
+        row = self.ledger.get(PKG, self.code)
+        row["state"] = "uploaded"
+        self.ledger.put(row)
+        play.calls.clear()
+        for invalid in ("", "a" * 63, "a" * 65, "g" * 64, "A" * 64, unsigned + "\n"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(pr.Refused, "unsigned.*64"):
+                pr.publish(self.manifest, self.aab, self.ledger, play, unsigned_sha256=invalid)
+            self.assertEqual(play.calls, [])
+            self.assertEqual(self.ledger.get(PKG, self.code), row)
+        out = pr.publish(self.manifest, self.aab, self.ledger, play)
+        self.assertTrue(out.evidence["ledgerRecovered"])
+        self.assertEqual(self.ledger.get(PKG, self.code)["unsignedSha256"], unsigned)
+        self.assertEqual(play.writes(), [])
+
+    def test_manual_retry_preserves_unsigned_identity_at_every_checkpoint(self):
+        unsigned = "1" * 64
+        play = self.boot_play()
+        self.ledger.put({"package": PKG, "versionCode": self.code, "sha256": self.digest,
+                         "unsignedSha256": unsigned, "tag": self.manifest.tag, "state": "uploading"})
+        writes = []
+        self.ledger.sync = lambda row: writes.append((row["state"], row["unsignedSha256"]))
+        pr.publish(self.manifest, self.aab, self.ledger, play)
+        self.assertEqual(writes, [(state, unsigned) for state in ("uploading", "uploaded", "committed")])
+        out = pr.publish(self.manifest, self.resigned(), self.ledger, play, unsigned_sha256=unsigned)
+        self.assertEqual(out.status, "noop")
+
+    def test_resigned_retry_cannot_replace_an_upload_not_yet_visible(self):
+        play = self.boot_play()
+        unsigned = "1" * 64
+        row = {"package": PKG, "versionCode": self.code, "sha256": self.digest,
+               "unsignedSha256": unsigned, "tag": self.manifest.tag, "state": "uploading"}
+        self.ledger.put(row)
+        with self.assertRaisesRegex(pr.Refused, "reconcile before retrying"):
+            pr.publish(self.manifest, self.resigned(), self.ledger, play, unsigned_sha256=unsigned)
+        self.assertEqual(play.writes(), [])
+        self.assertEqual(self.ledger.get(PKG, self.code), row)
+
+        play.bundles[self.code] = self.digest
+        out = pr.publish(self.manifest, self.resigned(), self.ledger, play, unsigned_sha256=unsigned)
+        self.assertEqual(out.status, "published")
+        self.assertNotIn("upload", out.writes)
+        self.assertEqual(self.ledger.get(PKG, self.code)["sha256"], self.digest)
+
+    def test_ledger_digest_overrides_resigned_artifact_during_adoption(self):
+        resigned = self.resigned()
+        unsigned = "1" * 64
+        row = {"package": PKG, "versionCode": self.code, "sha256": self.digest,
+               "unsignedSha256": unsigned, "tag": self.manifest.tag, "state": "uploading"}
+        for live in (False, True):
+            with self.subTest(live=live):
+                play = self.boot_play()
+                play.bundles[self.code] = hashlib.sha256(resigned.read_bytes()).hexdigest()
+                if live:
+                    for track in self.manifest.tracks:
+                        play.tracks[track] = [{"versionCodes": [str(self.code)], "name": self.manifest.release_name,
+                                               "releaseNotes": [{"language": k, "text": v}
+                                                                for k, v in self.manifest.release_notes.items()]}]
+                self.ledger.put(row)
+                play.calls.clear()
+                with self.assertRaisesRegex(pr.Refused, "digest|already holds"):
+                    pr.publish(self.manifest, resigned, self.ledger, play, unsigned_sha256=unsigned)
+                self.assertEqual(play.writes(), [])
+                self.assertEqual(self.ledger.get(PKG, self.code), row)
+
+    def test_original_signed_bundle_can_resume_after_upload_never_reached_play(self):
+        play = self.boot_play()
+        upload = play.bundles_upload
+
+        def fail_before_upload(edit, data):
+            raise TimeoutError("request never reached Play")
+
+        play.bundles_upload = fail_before_upload
+        with self.assertRaises(TimeoutError):
+            pr.publish(self.manifest, self.aab, self.ledger, play)
+        row = self.ledger.get(PKG, self.code)
+        self.assertEqual((row["state"], row["sha256"]), ("uploading", self.digest))
+        self.assertNotIn(self.code, play.bundles)
+
+        play.bundles_upload = upload
+        out = pr.publish(self.manifest, self.aab, self.ledger, play)
+        self.assertEqual(out.status, "published")
+        self.assertEqual(out.writes.count("upload"), 1)
+        self.assertEqual(play.bundles[self.code], self.digest)
 
     def test_rebuild_with_new_signature_same_unsigned_is_zero_writes(self):
         play = self.boot_play()
@@ -511,6 +678,11 @@ class Publish(Base):
         play = self.boot_play()
         pr.publish(self.manifest, self.aab, self.ledger, play)
         play.bundles[self.code] = "9" * 64
+        play.calls.clear()
+        summary = pr.publish(self.manifest, self.aab, self.ledger, play)
+        self.assertEqual(summary.evidence["digestSource"], "committed-ledger")
+        self.assertEqual(summary.evidence["playSha256"], self.digest)
+        self.assertNotIn("edit_insert", play.calls)
         with self.assertRaises(pr.Refused):
             pr.publish(self.manifest, self.aab, self.ledger, play, verify=True)
 

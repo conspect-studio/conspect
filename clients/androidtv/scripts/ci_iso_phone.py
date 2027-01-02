@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -20,15 +21,20 @@ PROFILE = cs.PROFILES['phone']
 TEST_CLASS = es.APP_ID + '.iso.IsoCameraInstrumentedTest'
 AVD = 'conspect-iso-phone-ci'
 REVIEW = {'iso-review-phone': 'phone', 'iso-review-tablet': 'tablet'}
+LIVE_REVIEW = {'live-review-phone': 'phone', 'live-review-tablet': 'tablet'}
 REVIEW_CLASS = es.APP_ID + '.iso.IsoLibraryReviewTest'
-REVIEW_STATES = ['list', 'normal', 'partial', 'export-warning', 'cancel', 'low-space', 'recovered', 'unknown', 'unplayable']
+LIVE_REVIEW_CLASS = es.APP_ID + '.live.LiveScreenReviewTest#capture'
+LIVE_REVIEW_STATES = ['iso-only-muted', 'battery', 'sound-lost', 'sign-in-needed', 'retry-stall', 'interrupted-preview', 'studio-identity']
+LIVE_REVIEW_OPTIONAL = ['iso-storage-failure']
+REPAIR_REVIEW_STATES = ['unplayable', 'no-export', 'repair-delete-confirm', 'repair-delete-cancel']
+REVIEW_STATES = ['list', 'normal', 'partial', 'export-warning', 'cancel', 'low-space', 'recovered', 'unknown'] + REPAIR_REVIEW_STATES
 REVIEW_STATES += ['choice-off', 'choice-live-mic', 'choice-record-mic', 'choice-mic-only']
 REVIEW_STATES += ['active-both', 'active-mic-only', 'active-saving', 'active-file-only']
 
 
 def require_host(mode: str) -> str:
     head = os.environ.get('HEAD_SHA', '')
-    if (mode not in ('iso-phone', 'iso-phone-mic', 'iso-phone-dual', 'iso-phone-reverse', *REVIEW)
+    if (mode not in ('iso-phone', 'iso-phone-mic', 'iso-phone-dual', 'iso-phone-reverse', *REVIEW, *LIVE_REVIEW)
             or os.environ.get('GITHUB_ACTIONS') != 'true'
             or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'
             or os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
@@ -542,31 +548,71 @@ def review_png(data: bytes) -> tuple[int, int, int]:
     return width, height, lit
 
 
-def instrument_review(device: cs.OwnedDevice, staged: Path, form: str) -> list[dict]:
+def instrument_live_review(device: cs.OwnedDevice, staged: Path, form: str, *, large: bool = False) -> list[dict]:
+    if form not in REVIEW.values():
+        raise cc.fail('unsupported live review form')
+    scale = '2.0' if large else '1.0'
+    # Never accept a cached image from another invocation, even at the same scale.
+    token = secrets.token_hex(16)
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', LIVE_REVIEW_CLASS,
+                          '-e', 'isoScale', scale, '-e', 'liveRun', token, '-e', 'liveForm', form,
+                          f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner', timeout=360)
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    states = [line.partition('=')[2] for line in lines if line.startswith('INSTRUMENTATION_STATUS: live_review=')]
+    codes = [line.partition(': ')[2] for line in lines if line.startswith('INSTRUMENTATION_STATUS_CODE:')]
+    expected = LIVE_REVIEW_STATES
+    allowed = set(expected + LIVE_REVIEW_OPTIONAL)
+    if (len(states) not in (len(expected), len(expected) + len(LIVE_REVIEW_OPTIONAL))
+            or set(states) - allowed or len(states) != len(set(states)) or not set(expected).issubset(states)
+            or codes != ['1'] + ['2'] * len(states) + ['0']
+            or [line for line in lines if line.startswith('OK (')] != ['OK (1 test)']
+            or lines[-1:] != ['INSTRUMENTATION_CODE: -1']
+            or any(line.startswith(('FAILURES!!!', 'INSTRUMENTATION_FAILED', 'INSTRUMENTATION_ABORTED',
+                                    'INSTRUMENTATION_RESULT: shortMsg=')) for line in lines)):
+        raise cc.fail(f'live review at font scale {scale} did not capture the complete screenshot set')
+    shots = []
+    for state in expected + [name for name in LIVE_REVIEW_OPTIONAL if name in states]:
+        data = device.checked('shell', '-T', 'run-as', es.APP_ID, 'cat', f'cache/live-review/{token}/{state}.png')
+        width, height, lit = review_png(data)
+        sha = hashlib.sha256(data).hexdigest()
+        if any(shot['sha256'] == sha for shot in shots):
+            raise cc.fail('duplicate live review screenshot')
+        name = state + ('-200' if large else '') + '.png'
+        (staged / name).write_bytes(data)
+        shots.append(dict(state=state, file=name, font_scale=scale, width=width, height=height,
+                          lit_pixels=lit, sha256=sha))
+    return shots
+
+
+def instrument_review(device: cs.OwnedDevice, staged: Path, form: str, *, large: bool = False) -> list[dict]:
     if form not in REVIEW.values():
         raise cc.fail('unsupported review form')
+    scale = '2.0' if large else '1.0'
+    expected = REPAIR_REVIEW_STATES if large else REVIEW_STATES
+    cache = 'iso-review-large' if large else 'iso-review'
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', REVIEW_CLASS,
                           '-e', 'isoReview', 'private-blue-fixtures', '-e', 'isoForm', form,
+                          '-e', 'isoScale', scale,
                           f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner', timeout=360)
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     states = [line.partition('=')[2] for line in lines if line.startswith('INSTRUMENTATION_STATUS: iso_review=')]
     codes = [line.partition(': ')[2] for line in lines if line.startswith('INSTRUMENTATION_STATUS_CODE:')]
-    if (states != REVIEW_STATES or codes != ['1'] + ['2'] * len(REVIEW_STATES) + ['0']
+    if (states != expected or codes != ['1'] + ['2'] * len(expected) + ['0']
             or [line for line in lines if line.startswith('OK (')] != ['OK (1 test)']
             or lines[-1:] != ['INSTRUMENTATION_CODE: -1']
             or any(line.startswith(('FAILURES!!!', 'INSTRUMENTATION_FAILED', 'INSTRUMENTATION_ABORTED')) for line in lines)):
-        last = next((state for state in reversed(states) if state in REVIEW_STATES), 'preflight')
-        raise cc.fail(f'library review failed at or after {last}')
+        last = next((state for state in reversed(states) if state in expected), 'preflight')
+        raise cc.fail(f'library review at font scale {scale} failed at or after {last}')
     shots = []
-    for state in REVIEW_STATES:
-        name = state + '.png'
-        data = device.checked('shell', '-T', 'run-as', es.APP_ID, 'cat', 'cache/iso-review/' + name)
+    for state in expected:
+        name = state + ('-200' if large else '') + '.png'
+        data = device.checked('shell', '-T', 'run-as', es.APP_ID, 'cat', f'cache/{cache}/{state}.png')
         width, height, lit = review_png(data)
         sha = hashlib.sha256(data).hexdigest()
         if any(shot['sha256'] == sha for shot in shots):
             raise cc.fail('duplicate library screenshot')
         (staged / name).write_bytes(data)
-        shots.append(dict(state=state, file=name, width=width, height=height, lit_pixels=lit, sha256=sha))
+        shots.append(dict(state=state, file=name, font_scale=scale, width=width, height=height, lit_pixels=lit, sha256=sha))
     return shots
 
 
@@ -579,11 +625,14 @@ def debug_profile(sdk: Path) -> dict:
     return dict(debug_sha256=digest, debug_target_sdk=target)
 
 
-def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None = None, reverse: bool = False) -> dict:
+def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None = None,
+            live: bool = False, reverse: bool = False) -> dict:
     if reverse and (audio or dual or review is not None):
         raise cc.fail('reverse is a separate silent mode')
     if review is not None and (review not in REVIEW.values() or audio or dual):
         raise cc.fail('review requires a supported sensor-free AVD')
+    if live and review not in LIVE_REVIEW.values():
+        raise cc.fail('live review requires a supported form')
     profile = cs.PROFILES[review] if review else PROFILE
     if dual and audio:
         raise cc.fail('dual is silent only')
@@ -616,8 +665,26 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
         if review:
             staged = work / 'screens'
             staged.mkdir()
-            return dict(screenshots=instrument_review(device, staged, review), **app, test_sha256=test_sha,
-                        profile=profile['device'], image=profile['image'], test_class=REVIEW_CLASS, form_factor=review,
+            capture = instrument_live_review if live else instrument_review
+            capture_class = LIVE_REVIEW_CLASS if live else REVIEW_CLASS
+            cc.set_font_scale(device, '1.0')
+            shots = capture(device, staged, review)
+            try:
+                cc.set_font_scale(device, '2.0')
+                shots += capture(device, staged, review, large=True)
+            finally:
+                cc.set_font_scale(device, '1.0')
+            if len({shot['sha256'] for shot in shots}) != len(shots):
+                raise cc.fail('duplicate screenshots across font scales')
+            if live:
+                return dict(screenshots=shots, **app, test_sha256=test_sha,
+                            profile=profile['device'], image=profile['image'], test_class=capture_class, form_factor=review,
+                            run_url=os.environ['RUN_URL'], fingerprint=device.shell('getprop', 'ro.build.fingerprint'),
+                            limits='Sensor-free live screen review screenshots from synthetic, local UI states only. '
+                                   'No receiver, pairing, network, recording or delivery. Host capture proves neither device '
+                                   'qualification nor behavior on physical hardware.')
+            return dict(screenshots=shots, **app, test_sha256=test_sha,
+                        profile=profile['device'], image=profile['image'], test_class=capture_class, form_factor=review,
                         run_url=os.environ['RUN_URL'], fingerprint=device.shell('getprop', 'ro.build.fingerprint'),
                         fixture_sha256='66da9f3cc77b779a0f17e1f1eefaf737c73dcd36e760ad27ae2178468673daca',
                         limits='Debug library UI, private synthetic silent blue clips and a truncated fixture. '
@@ -673,15 +740,17 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
 def run(mode: str, out: Path) -> None:
     head = require_host(mode)
     with tempfile.TemporaryDirectory(prefix='conspect-iso-') as work:
-        result = collect(Path(work), mode == 'iso-phone-mic', dual=mode == 'iso-phone-dual', review=REVIEW.get(mode),
+        result = collect(Path(work), mode == 'iso-phone-mic', dual=mode == 'iso-phone-dual',
+                         review=REVIEW.get(mode) or LIVE_REVIEW.get(mode),
+                         live=mode in LIVE_REVIEW,
                          reverse=mode == 'iso-phone-reverse')
         evidence = out / 'evidence'
         evidence.mkdir(parents=True)
         record = dict(head_sha=head, mode=mode, **result)
         (evidence / 'provenance.json').write_text(json.dumps(record, indent=2) + '\n')
-        if mode in REVIEW:
-            for state in REVIEW_STATES:
-                name = state + '.png'
+        if mode in REVIEW or mode in LIVE_REVIEW:
+            for shot in result['screenshots']:
+                name = shot['file']
                 (evidence / name).write_bytes((Path(work) / 'screens' / name).read_bytes())
             cs.write_sums(evidence)
     print(json.dumps(record))
@@ -689,5 +758,5 @@ def run(mode: str, out: Path) -> None:
 
 if __name__ == '__main__':
     if len(sys.argv) != 3:
-        sys.exit('usage: ci_iso_phone.py iso-phone|iso-phone-mic|iso-phone-dual|iso-phone-reverse|iso-review-phone|iso-review-tablet <out-dir>')
+        sys.exit('usage: ci_iso_phone.py iso-phone|iso-phone-mic|iso-phone-dual|iso-phone-reverse|iso-review-phone|iso-review-tablet|live-review-phone|live-review-tablet <out-dir>')
     run(sys.argv[1], Path(sys.argv[2]))

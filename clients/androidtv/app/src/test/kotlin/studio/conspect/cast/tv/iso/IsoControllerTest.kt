@@ -8,11 +8,16 @@ import studio.conspect.cast.tv.iso.camera.IsoReason
 import studio.conspect.cast.tv.iso.camera.IsoResult
 import studio.conspect.cast.tv.iso.camera.MicBuffer
 import studio.conspect.cast.tv.iso.store.IsoClipStore
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.ArrayDeque
+import java.util.concurrent.RejectedExecutionException
 
 class IsoControllerTest {
     @get:Rule val folder = TemporaryFolder()
     private val disk = ArrayDeque<Runnable>()
+    private val exports = ArrayDeque<Runnable>()
+    private var rejectExports = false
     private val main = ArrayDeque<Runnable>()
     private val timers = ArrayDeque<Runnable>()
     private var free = 200L * 1024 * 1024
@@ -33,7 +38,8 @@ class IsoControllerTest {
         }
     }
     private val controller by lazy {
-        IsoController({ store }, { check(!readFails); free }, { allowed && (!it || audioAllowed) }, { clock }, { disk.add(it) }, { main.add(it) },
+        IsoController({ store }, { check(!readFails); free }, { allowed && (!it || audioAllowed) }, { clock }, { disk.add(it) },
+            { if (rejectExports) throw RejectedExecutionException() else exports.add(it) }, { main.add(it) },
             { timers.add(it) }, audioCovered = { covered() }, micOnlyPermitted = { audioAllowed }) { options, started, finished ->
             val session = Session(options, started, finished)
             sessions.add(session)
@@ -587,6 +593,134 @@ class IsoControllerTest {
         drain()
         assertEquals(3, states.size)
         assertTrue(later.file.exists())
+    }
+
+    private fun rawTake(text: String = "raw bytes"): IsoClipStore.Reservation {
+        drain()
+        val take = store.reserve(true, 1)
+        take.file.writeText(text)
+        valid = false
+        assertNull(store.publish(take.id))
+        valid = true
+        return take
+    }
+
+    /** [drain] never runs [exports]: an undrained transfer stands for a provider that does not return. */
+    private fun stalledExport(id: String, out: ByteArrayOutputStream = ByteArrayOutputStream(),
+        done: (Result<Unit>) -> Unit = {}) {
+        controller.export({ it.openNeedsRepair(id) }, { it.copyTo { out } }, done)
+        drain()
+        assertEquals(1, exports.size)
+    }
+
+    @Test fun rigReservesAndPublishesWhileAnExportDestinationIsStalled() {
+        val raw = rawTake()
+        val out = ByteArrayOutputStream()
+        var exported: Result<Unit>? = null
+        stalledExport(raw.id, out) { exported = it }
+
+        var reserved: IsoClipStore.Reservation? = null
+        controller.reserveForRig(true) { reserved = it.getOrThrow() }
+        drain()
+        val take = checkNotNull(reserved)
+        take.file.writeText("media")
+        var published: IsoClipStore.Clip? = null
+        controller.publishForRig(take.id, clean = true) { published = it.getOrThrow() }
+        drain()
+        assertEquals(take.id, published?.id)
+        assertNull(exported)
+        assertTrue(controller.busy)
+
+        exports.remove().run()
+        drain()
+        assertTrue(checkNotNull(exported).isSuccess)
+        assertEquals("raw bytes", out.toString())
+        assertEquals(9L, store.needsRepairBytes(raw.id))
+        assertFalse(controller.busy)
+    }
+
+    @Test fun stalledExportExcludesDeleteSecondExportAndStandaloneTake() {
+        val raw = rawTake()
+        val states = mutableListOf<Boolean>()
+        controller.observe { states.add(it.busy) }
+        stalledExport(raw.id)
+        val refused = mutableListOf<Boolean>()
+        controller.library({ it.delete(raw.id) }) { refused.add(it.isFailure) }
+        controller.export({ it.openNeedsRepair(raw.id) }, { it.copyTo { fail(); ByteArrayOutputStream() } }) { refused.add(it.isFailure) }
+        start()
+        assertEquals(listOf(true, true), refused)
+        drain()
+        assertTrue(sessions.isEmpty())
+        assertEquals(1, exports.size)
+        assertEquals(9L, store.needsRepairBytes(raw.id))
+        exports.remove().run()
+        drain()
+        assertEquals(listOf(false, true, false), states)
+        var deleted = false
+        controller.library({ it.delete(raw.id) }) { deleted = it.getOrThrow() }
+        drain()
+        assertTrue(deleted)
+    }
+
+    @Test fun recoveryPrecedesExportAndNeverClaimsTheRigReservation() {
+        val old = store.reserve(true, 1)
+        old.file.writeText("media")
+        var source: IsoClipStore.ExportSource? = null
+        controller.export({ clips -> clips.openPublished(clips.list().single()).also { source = it } },
+            { it.copyTo { ByteArrayOutputStream() } }) { assertTrue(it.isSuccess) }
+        var reserved: IsoClipStore.Reservation? = null
+        controller.reserveForRig(true) { reserved = it.getOrThrow() }
+        drain()
+        assertEquals(old.id, source?.file?.parentFile?.name)
+        checkNotNull(reserved).file.writeText("live")
+        exports.remove().run()
+        drain()
+        assertEquals("live", checkNotNull(reserved).file.readText())
+        assertEquals(listOf(old.id), store.list().map { it.id })
+    }
+
+    @Test fun everyExportFailureClosesTheSourceKeepsTheTakeAndRestoresIdle() {
+        val raw = rawTake()
+        val brokenWrite = object : ByteArrayOutputStream() {
+            override fun write(b: ByteArray, off: Int, len: Int) { throw IOException("write") }
+        }
+        val brokenClose = object : ByteArrayOutputStream() { override fun close() { throw IOException("close") } }
+        val transfers = mapOf<String, (IsoClipStore.ExportSource) -> Unit>(
+            "inspect" to { _ -> error("inspect") },
+            "open" to { it.copyTo { throw IOException("open") } },
+            "write" to { it.copyTo { brokenWrite } },
+            "close" to { it.copyTo { brokenClose } },
+            "rejected" to { _ -> fail("rejected transfer ran") },
+        )
+        for ((name, transfer) in transfers) {
+            rejectExports = name == "rejected"
+            lateinit var source: IsoClipStore.ExportSource
+            var result: Result<Unit>? = null
+            controller.export({ clips -> clips.openNeedsRepair(raw.id).also { source = it } }, transfer) { result = it }
+            drain()
+            exports.poll()?.run()
+            drain()
+            assertTrue(name, checkNotNull(result).isFailure)
+            assertFalse(name, controller.busy)
+            assertThrows(name, IOException::class.java) { source.copyTo { ByteArrayOutputStream() } }
+            assertEquals(name, 9L, store.needsRepairBytes(raw.id))
+        }
+        rejectExports = false
+        var missing: Result<Unit>? = null
+        controller.export({ it.openNeedsRepair("00000000-0000-4000-8000-000000000000") },
+            { _ -> fail("transfer without a source") }) { missing = it }
+        drain()
+        assertTrue(checkNotNull(missing).isFailure && exports.isEmpty() && !controller.busy)
+    }
+
+    @Test fun shortCopyIsAFailureNotAnExport() {
+        val raw = rawTake()
+        var result: Result<Unit>? = null
+        controller.export({ clips -> clips.openNeedsRepair(raw.id).also { it.file.writeText("raw") } },
+            { it.copyTo { ByteArrayOutputStream() } }) { result = it }
+        drain(); exports.remove().run(); drain()
+        assertTrue(checkNotNull(result).isFailure)
+        assertFalse(controller.busy)
     }
 
     @Test fun recoveryPrecedesReservationAndLibraryCannotRaceWithTake() {

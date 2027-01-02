@@ -35,7 +35,7 @@ python3 clients/androidtv/release/play_release.py version --tag android/v0.1.1  
 **Release writes are disabled.** CI currently performs unsigned read-only preparation only. The `sign` and `publish`
 jobs have literal `if: false` job-level guards, so neither can enter `play-internal` or access Play secrets. No CI job
 has a credential to write the ledger. Before enabling signing or publishing, provision and verify the
-[ledger repository](#ledger-repository) and its deploy key.
+[ledger repository](#ledger-repository) with an isolated write credential and a dedicated publisher runner.
 
 1. Add `clients/androidtv/release/manifests/android-vX.Y.Z.json` (tracks `qa` and/or `tv:qa` only, status
    `completed`) on main. A tag without a manifest is a no-op: build and compare are conditional on the manifest.
@@ -50,6 +50,10 @@ has a credential to write the ledger. Before enabling signing or publishing, pro
 
 ### Ledger and evidence safety contract
 
+- Verify [ruleset 30188435](https://github.com/conspect-studio/conspect/rules/30188435) before a tagged release.
+  It blocks updates and deletions for `refs/tags/android/v*`. It does not restrict creation or require signed tags.
+  `check-tag` validates the tag name and ancestry, not the signer's identity. Do not treat either check as approval
+  to enable the disabled signing or publication jobs.
 - `publish` and `seed-ledger` need `--ledger-sync` with the absolute path of the `ledger-sync.sh` beside
   `play_release.py`. Any other command is refused. `ledger-status` uses the same helper.
 - `--ledger` is the `ledger/` directory of a dedicated checkout of the ledger repository (`android-release-ledger`
@@ -60,16 +64,35 @@ has a credential to write the ledger. Before enabling signing or publishing, pro
   read or push. There is no option or environment variable that changes the pin, and no fallback to the source
   repository.
 - The helper checks the checkout before every read and write, commits exactly one row, and accepts a push only
-  when a new fetch shows the remote at that commit. A moved ledger or an unknown result stops the run. Run again.
+   when a new fetch shows the remote at that commit. A moved ledger or an unknown result stops the run. Run again.
+- A ledger push retry is not a Play upload retry. If Play does not list a bundle for the recorded code, the publisher
+  refuses to upload a differently signed bundle and preserves the ledger digest. If Play later lists the recorded
+  bundle, a retry with the same unsigned build can adopt it without uploading again. If Play lists a different
+  signed digest, stop even if it matches the local retry artifact. With a ledger row, only the recorded signed digest
+  qualifies for live-track recovery or edit-based adoption. Without a row, Play must match the local signed bundle.
+  A retry with the original signed bundle retains the recorded unsigned digest even without `--unsigned-sha256`.
+  Preserve the original signed
+  artifact and reconcile the Play version code and digest against the authoritative ledger before retrying.
+  Do not edit the ledger row to force a match. Signing and publishing remain disabled.
 - `--evidence` names a new file, outside the ledger checkout, in an existing directory with no symlink in its path.
   It is reserved before any ledger or Play write. A failed evidence write empties the file.
+  If Play commits but the final ledger write raises an exception, the CLI exits refused and reports
+  `play-committed-ledger-unconfirmed` on stdout and in the reserved evidence file if writable. This is not a
+  successful publication. A crash or evidence failure can still leave no record. Retain the failed job reference
+  and reconcile both target tracks and the bundle digest in Play with the authoritative ledger before another write.
 - A ledger write that does not verify leaves a `.<package>.<code>.untrusted` marker. Reads of that row are refused.
   The next `check` removes the marker and the unpushed bytes. CLI reads must match the verified commit.
 - A directory cannot prove its own rows: POSIX has no lock or compare-and-swap that stops another writer. Trust is
   decided on the bytes read. The CLI accepts only bytes of the verified commit, and pushes only the bytes it wrote.
   A `Ledger` without that commit authority (library and tests) accepts only bytes that the same process wrote.
 - Replacing a row needs Linux (`renameat2`); other systems refuse.
-- `--dry-run` and `--verify` exclude each other.
+- `--dry-run` and `--verify` exclude each other. Use `--dry-run` for a Play summary without an edit. It cannot
+  verify halt status or the remote bundle digest. An ordinary `noop` with `digestSource: committed-ledger` reports
+  the recorded `playSha256`, not a fresh digest from Play.
+- **`publish --verify` is not a read-only command.** For a matching release it opens a disposable edit to check
+  halt status, notes and the remote digest. This can invalidate another open edit. It can also recover a missing
+  ledger commit. If the tracks do not match and no committed row protects the code, the normal publication path
+  can upload a signed bundle and commit track changes. Do not use this flag for a read-only audit.
 
 These checks do not protect against another process that runs as the publisher's user during a command. Run the
 publisher on a runner that no other job shares. The workflow runs each job on a GitHub-hosted runner, which is a
@@ -92,11 +115,13 @@ fixed by a higher code; never re-use a code.
 ## Ledger repository
 
 The workflow token and any `contents: write` credential on `conspect-studio/conspect` can write every branch there.
-So the ledger is a separate private repository, written with a deploy key: GitHub limits a deploy key to the one
-repository that holds it. These steps are not yet done. As a repository administrator with GitHub SSH access, save
-the block to a file and run it with `bash` on a trusted machine, signed in to `gh` and `op`. It stops at the first
-failed check. It deletes nothing: the key stays in the work directory until you run
-[the key cleanup](#delete-the-local-key-copy) yourself.
+Use a separate private ledger repository. Verify that the publisher cannot write to the source repository or other repositories.
+Keep writes disabled until the credential and runner meet [#821](https://github.com/conspect-studio/conspect/issues/821).
+
+### Historical deploy-key proposal (do not execute)
+
+The following provisioning and rotation examples describe the previous design, not an approved bootstrap path.
+Do not create a deploy key, set its secret, or enable the publisher with these examples.
 
 ```sh
 set -euo pipefail
@@ -161,8 +186,18 @@ you type `delete`. If it refuses, keep the files and repair the backup first.
 )
 ```
 
-Then add a ruleset on the ledger repository for `android-release-ledger` that blocks deletion and non-fast-forward
-pushes, with no bypass. If the organisation plan has no rulesets for private repositories, record that in the issue.
+The ledger repository uses ruleset `30955811` for `refs/heads/android-release-ledger` only. Verify its scope and
+effective rules without a test push:
+
+```sh
+repo=repos/conspect-studio/conspect-android-ledger
+gh api "$repo/rulesets/30955811" --jq '{enforcement,conditions,bypass_actors}'
+gh api "$repo/rules/branches/android-release-ledger" --jq '.[] | {ruleset_id,type}'
+```
+
+Require active enforcement, the exact branch with no exclusions, an explicit empty bypass list, and both `deletion`
+and `non_fast_forward` from that ruleset. Stop if the API omits the bypass list or either rule. On a replacement
+repository, restore those rules with no bypass and verify the new ID before any publisher write.
 Keep the old `android-release-ledger` branch of the source repository as history. No tool reads it.
 
 To verify a checkout without a write (the ledger commands reset it, so use a new one):
@@ -185,6 +220,8 @@ create a new key, update 1Password and `PLAY_SERVICE_ACCOUNT_JSON`, delete the o
 [Ledger deploy key rotation](#ledger-deploy-key-rotation).
 
 ### Ledger deploy key rotation
+
+**Historical only.** Do not provision a replacement deploy key for the current release path. See #821.
 
 The old and the new key stay registered and backed up, each in its own 1Password document, until the new secret is
 verified. Never write a new key into an existing document. No release run may be active. These steps change no
@@ -280,17 +317,21 @@ Start again at step 1 only after `deploy key <ID> is absent`. Keep the replaceme
 ID, then run steps 1 and 2.
 Until the new secret works, a release run fails at the ledger checkout and writes nothing.
 
-## Bootstrap state (2026-12-01)
+## Bootstrap state (2026-12-23 Console readback)
+
+[Issue #821](https://github.com/conspect-studio/conspect/issues/821) records an active phone/tablet internal release for two listed testers, not a TV release or a verified install.
+The signed bundle SHA-256 `5d9f37d89104b0e6befe6d26ee3869d7af4b02d5a7a63b41e29b4b4cb5f9de14` is a local pre-upload check, not a Play digest.
+The tag workflow only verified unsigned bundles. Do not repeat the phone upload or reuse its version code for a new build.
 
 | Step (ADR runbook) | State |
 |---|---|
 | Upload key, 1Password item, `play-internal` secrets, ledger branch | provisioned, but unused while release writes are disabled |
-| Ledger repository, deploy key, `ANDROID_LEDGER_DEPLOY_KEY` | pending ([Ledger repository](#ledger-repository)); needed before step 5 |
-| 1. Console account facts | **blocked: Google login.** The headless browser has no session for `troy@aperim.com`; `https://play.google.com/console/u/0/developers` redirects to the public `https://google.play/business/`. |
-| 2. Find or create `studio.conspect.cast.tv` | pending (needs step 1) |
+| Release ledger | Verify isolated write access before seeding the row. Do not use a deploy key for this step (see #821). |
+| 1. Console account facts | Verify account details before further changes. |
+| 2. Find or create `studio.conspect.cast.tv` | The app exists. Select the existing package. |
 | 3. Store listing, TV form factor opt-in | pending; needs store copy, graphics, legal/contact input |
 | 4. App content declarations | pending; legal attestations are human decisions |
-| 5. App signing enrolment, upload cert, bootstrap AAB `android/v0.1.1` in Internal testing, `seed-ledger` | pending; Play rejected 0.1.0 |
+| 5. Bootstrap AAB `android/v0.1.1` | Phone/tablet internal track active, code `100001001`. TV acceptance and the ledger row remain unverified. |
 | 6. GCP project, Play Developer API, service account, Play user invite, `PLAY_SERVICE_ACCOUNT_JSON` | pending. `https://console.cloud.google.com/` needs the same login; no Google Cloud credential in 1Password can create service accounts (the `aperim-fs` keys have IAM disabled). |
 
 ### Remaining browser steps, in order
@@ -306,21 +347,32 @@ Until the new secret works, a release run fails at the ledger checkout and write
    data safety.
 5. Play rejected `android/v0.1.0` (code `100001000`) because automatic protection requires API 24.
    Never reuse that tag or code. Verify both unsigned artifacts from the protected `android/v0.1.1`
-   tag (code `100001001`) match, then sign one copy locally with
-   `release/sign-aab.sh`. In **Test and release → App integrity** enrol in Play App Signing (Google-generated
-   key) and register `upload_cert_pem`. Under **Testing → Internal testing** (phone, then the TV form factor)
-   create a release with that AAB, add a tester list, roll out. Read back both tracks and record “same code
-   accepted” or stop. Then:
+   tag (code `100001001`) match. Verify the original signed bundle against the digest above and confirm the existing
+   upload certificate in **Test and release → App integrity**. Under **Testing → Internal testing**, select the existing
+   bundle for the TV form factor only. Read back both tracks. Stop unless both show `100001001` on `qa` and `tv:qa`.
+   The phone-only readback does not qualify. `seed-ledger` trusts the operator's evidence and writes a verified row;
+    it does not query Play. Use only an isolated ledger checkout with the approved repository-scoped credential and
+    no personal Git credentials. From the source repository root, check the existing row first:
+
+    ```sh
+    python3 clients/androidtv/release/play_release.py ledger-status --ledger "${LEDGER_CHECKOUT:?}/ledger" \
+      --package studio.conspect.cast.tv --tag android/v0.1.1
+    ```
+
+    Proceed with the seed only if the command succeeds and returns `null`. If it returns a row, do not seed again.
+    Check that the row is committed and verified and matches the Play evidence. If it does not, stop and send
+    the discrepancy to the ledger owner for a reviewed correction. Do not delete the row, rewrite ledger history,
+    or allocate a new code to get past this check. Run the seed with all four evidence variables set:
 
    ```sh
-   python3 clients/androidtv/release/play_release.py seed-ledger --ledger <ledger checkout>/ledger \
+   python3 clients/androidtv/release/play_release.py seed-ledger --ledger "${LEDGER_CHECKOUT:?}/ledger" \
      --ledger-sync "$PWD/clients/androidtv/release/ledger-sync.sh" \
-     --package studio.conspect.cast.tv --tag android/v0.1.1 --sha256 <signed aab sha256> \
-     --unsigned-sha256 <unsigned sha256> --signer-sha256 24:D2:...:1B:73 --tracks qa,tv:qa \
-     --console-state "<observed state>" --tv-same-code accepted
+     --package studio.conspect.cast.tv --tag android/v0.1.1 --sha256 "${SIGNED_SHA256:?}" \
+     --unsigned-sha256 "${UNSIGNED_SHA256:?}" --signer-sha256 "${SIGNER_SHA256:?}" --tracks qa,tv:qa \
+     --console-state "${CONSOLE_STATE:?}" --tv-same-code accepted
    ```
 
-   `<ledger checkout>` is a checkout of the [ledger repository](#ledger-repository). `seed-ledger` commits and pushes
+   `LEDGER_CHECKOUT` is the absolute path to the [ledger repository](#ledger-repository) checkout. `seed-ledger` commits and pushes
    the row to its `android-release-ledger` branch.
 6. **Google Cloud Console**: choose the release project, enable **Google Play Android Developer API**,
    create service account `conspect-play-publisher`, create a JSON key, store it in 1Password `Aperim` /

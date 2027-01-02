@@ -8,6 +8,15 @@ import emulator_smoke as es
 
 
 class IsoPhoneTests(unittest.TestCase):
+    def test_dispatch_keeps_iso_and_live_phone_and_tablet_separate(self):
+        for mode, form in {**iso.REVIEW, **iso.LIVE_REVIEW}.items():
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                with patch.object(iso, 'require_host', return_value='a' * 40), \
+                        patch.object(iso, 'collect', return_value={'screenshots': []}) as collect:
+                    iso.run(mode, Path(tmp))
+                    self.assertEqual(collect.call_args.kwargs['review'], form)
+                    self.assertEqual(collect.call_args.kwargs['live'], mode in iso.LIVE_REVIEW)
+
     def test_iso_app_profile_requires_actual_mobile_target(self):
         header = f"package: name='{es.APP_ID}' versionCode='1' compileSdkVersion='37'\nsdkVersion:'23'\n"
         with patch.object(Path, 'read_bytes', return_value=b'abc'), patch.object(iso.cc, 'tool') as tool:
@@ -544,6 +553,73 @@ class IsoPhoneTests(unittest.TestCase):
                                  event('iso_stage', 'sensitive') + 'sensitive' * 500)
         self.assertIn('setup', str(failure.exception))
         self.assertNotIn('sensitive', str(failure.exception))
+
+    def test_live_review_requires_complete_unique_named_screenshots(self):
+        names = iso.LIVE_REVIEW_STATES
+        def event(name):
+            return f'INSTRUMENTATION_STATUS: live_review={name}\nINSTRUMENTATION_STATUS_CODE: 2\n'
+        good = ('INSTRUMENTATION_STATUS_CODE: 1\n' + ''.join(event(name) for name in names)
+                + 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        device = Mock()
+        png = b'valid-png-fixture'
+        with patch.object(iso, 'review_png', return_value=(720, 1280, 1000)), \
+                patch.object(iso.hashlib, 'sha256') as sha:
+            sha.return_value.hexdigest.side_effect = [f'{i:064x}' for i in range(12)]
+            device.shell.return_value = good
+            device.checked.return_value = png
+            with tempfile.TemporaryDirectory() as tmp:
+                shots = iso.instrument_live_review(device, Path(tmp), 'phone')
+                self.assertEqual([shot['state'] for shot in shots], names)
+                args = device.shell.call_args.args
+                token = args[args.index('liveRun') + 1]
+                self.assertEqual([call.args[-1] for call in device.checked.call_args_list],
+                                 [f'cache/live-review/{token}/{name}.png' for name in names])
+                device.shell.return_value = good.replace(event(names[-1]), '')
+                with self.assertRaises(es.Fail):
+                    iso.instrument_live_review(device, Path(tmp), 'phone')
+                device.shell.return_value = good + event('unexpected')
+                with self.assertRaises(es.Fail):
+                    iso.instrument_live_review(device, Path(tmp), 'phone')
+                device.shell.return_value = good.replace(event(names[0]), event(names[0]) + event(names[0]))
+                with self.assertRaises(es.Fail):
+                    iso.instrument_live_review(device, Path(tmp), 'phone')
+                device.shell.return_value = good.replace('INSTRUMENTATION_CODE: -1', 'INSTRUMENTATION_RESULT: shortMsg=crash\nINSTRUMENTATION_CODE: -1')
+                with self.assertRaises(es.Fail):
+                    iso.instrument_live_review(device, Path(tmp), 'phone')
+
+    def test_live_review_never_reads_a_previous_capture_even_at_the_same_scale(self):
+        device = Mock()
+        device.shell.return_value = ('INSTRUMENTATION_STATUS_CODE: 1\n' +
+            ''.join(f'INSTRUMENTATION_STATUS: live_review={name}\nINSTRUMENTATION_STATUS_CODE: 2\n' for name in iso.LIVE_REVIEW_STATES) +
+            'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        device.checked.side_effect = lambda *args: args[-1].encode()
+        with patch.object(iso, 'review_png', return_value=(720, 1280, 1000)), tempfile.TemporaryDirectory() as tmp:
+            runs = []
+            for large in (False, True, True):
+                device.checked.reset_mock()
+                iso.instrument_live_review(device, Path(tmp), 'phone', large=large)
+                paths = {call.args[-1] for call in device.checked.call_args_list}
+                self.assertTrue(all(paths.isdisjoint(previous) for previous in runs))
+                args = device.shell.call_args.args
+                token = args[args.index('liveRun') + 1]
+                self.assertRegex(token, r'^[0-9a-f]{32}$')
+                self.assertEqual(paths, {f'cache/live-review/{token}/{state}.png' for state in iso.LIVE_REVIEW_STATES})
+                runs.append(paths)
+
+    def test_live_review_invokes_exact_test_class_at_each_scale_without_permissions(self):
+        device = Mock()
+        device.shell.return_value = ('INSTRUMENTATION_STATUS_CODE: 1\n' +
+            ''.join(f'INSTRUMENTATION_STATUS: live_review={name}\nINSTRUMENTATION_STATUS_CODE: 2\n' for name in iso.LIVE_REVIEW_STATES) +
+            'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        device.checked.return_value = b'png'
+        with patch.object(iso, 'review_png', return_value=(720, 1280, 1000)), \
+                patch.object(iso.hashlib, 'sha256') as sha, tempfile.TemporaryDirectory() as tmp:
+            sha.return_value.hexdigest.side_effect = [f'{i:064x}' for i in range(12)]
+            iso.instrument_live_review(device, Path(tmp), 'tablet', large=True)
+            args = device.shell.call_args.args
+            self.assertEqual(args[args.index('-e') + 2], iso.LIVE_REVIEW_CLASS)
+            self.assertIn(('isoScale', '2.0'), [tuple(args[i:i + 2]) for i in range(len(args) - 1)])
+            self.assertNotIn('android.permission.RECORD_AUDIO', args)
 
     def test_fresh_emulator_has_no_host_sensors_and_is_stopped_on_failed_verification(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(iso.os.environ, ANDROID_HOME=tmp), \

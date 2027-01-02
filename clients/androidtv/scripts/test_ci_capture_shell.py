@@ -5,8 +5,10 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 import zipfile
 from unittest import mock
@@ -21,6 +23,111 @@ import ci_capture_shell as cs  # noqa: E402
 
 APP = cs.es.APP_ID
 ROOT = pathlib.Path(__file__).resolve().parents[3]
+
+
+class MoqSchedulingTests(unittest.TestCase):
+    def test_only_applying_probe_label_queues_moq_in_an_isolated_group(self):
+        workflow = (ROOT / ".github/workflows/android-tv-capture.yml").read_text()
+        label_event = "github.event.action == 'labeled' && github.event.label.name == 'android-moq-probe'"
+        triggers = re.search(r"(?m)^    types: \[([^\n]+)\]$", workflow)
+        self.assertIsNotNone(triggers)
+        self.assertIn("labeled", triggers[1].split(", "))
+        self.assertNotIn("unlabeled", triggers[1].split(", "))
+        moq = workflow.split("\n  moq-probe:\n", 1)[1].split("\n    steps:", 1)[0]
+        self.assertIn("\n    if: github.event_name == 'pull_request' && " + label_event + "\n", moq)
+        self.assertIn("${{ " + label_event + " && 'moq' || 'capture' }}", workflow.split("\npermissions:", 1)[0])
+        capture = workflow.split("\n  capture:\n", 1)[1].split("\n    steps:", 1)[0]
+        self.assertIn("!(" + label_event + ") &&", capture)
+
+
+class MoqProbeProvenanceTests(unittest.TestCase):
+    def test_all_three_revisions_must_match_before_setup(self):
+        job = (ROOT / ".github/workflows/android-tv-capture.yml").read_text().split("\n  moq-probe:\n", 1)[1]
+        before, step = job.split("      - name: Verify MoQ source revisions before toolchain setup\n", 1)
+        self.assertIn("path: receiver-src", before)
+        self.assertNotIn("wrapper-validation@", before)
+        self.assertNotIn("cargo build", before)
+        script = textwrap.dedent(step.split("\n      - ", 1)[0].split("        run: |\n", 1)[1])
+        fixture = '''
+git() {
+  case "$*" in
+    *probe-src*) echo probe ;;
+    *receiver-src*) echo receiver ;;
+    *) echo app ;;
+  esac
+}
+'''
+        pins = dict(HEAD_SHA="app", PROBE_SHA="probe", RECEIVER_SHA="receiver")
+        for key in (None, *pins):
+            with self.subTest(mismatch=key):
+                env = dict(os.environ, GITHUB_WORKSPACE=str(ROOT), **pins)
+                if key:
+                    env[key] = "wrong"
+                run = subprocess.run(["bash", "-c", fixture + script], env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(run.returncode, 1 if key else 0, run.stdout + run.stderr)
+
+    def test_receiver_dependency_check_rejects_missing_libraries_and_ldd_failure(self):
+        workflow = (ROOT / ".github/workflows/android-tv-capture.yml").read_text()
+        check = workflow.split("          # Name any runtime soname", 1)[1].split("\n", 1)[1]
+        script = textwrap.dedent(check.split("          # Only the receiver process", 1)[0])
+        fixture = 'ldd() { printf "%s\\n" "$LDD_OUTPUT"; return "$LDD_STATUS"; }\n'
+        for output, status, expected in (
+            ("libavcodec.so => /fixture/libavcodec.so", "0", 0),
+            ("libavcodec.so => not found", "0", 1),
+            ("", "2", 1),
+        ):
+            with self.subTest(output=output, status=status):
+                run = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", fixture + script],
+                    env=dict(os.environ, FFMPEG_PREFIX="/fixture", LDD_OUTPUT=output, LDD_STATUS=status),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
+
+    def test_revision_mismatch_stops_probe_and_failure_retains_log(self):
+        workflow = (ROOT / ".github/workflows/android-tv-capture.yml").read_text()
+        step = workflow.split("      - name: boot, play and publish\n", 1)[1].split("\n      - ", 1)[0]
+        script = textwrap.dedent(step.split("\n        run: |\n", 1)[1])
+        fixture = '''
+git() {
+  case "$*" in
+    *probe-src*) echo probe ;;
+    *receiver-src*) echo receiver ;;
+    *) echo app ;;
+  esac
+}
+python3() {
+  test "$#" -eq 4 && test "$4" = "$GITHUB_WORKSPACE/receiver-src/target/release/examples/moq_ingest_receiver" || return 8
+  touch "$RUNNER_TEMP/probe-called"
+  if [ "$FAIL_PROBE" = 1 ]; then return 9; fi
+  mkdir -p "$RUNNER_TEMP/android-moq-probe/evidence"
+}
+'''
+        for revision, fail, expected, seconds in (
+            ("wrong", "0", 1, "120"), ("", "0", 1, "120"),
+            ("receiver", "1", 9, "120"), ("receiver", "0", 0, "600"),
+        ):
+            with self.subTest(revision=revision, fail=fail, seconds=seconds), tempfile.TemporaryDirectory() as d:
+                run = subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", fixture + script], cwd=ROOT,
+                    env=dict(os.environ, GITHUB_WORKSPACE=str(ROOT), RUNNER_TEMP=d,
+                             HEAD_SHA="app", PROBE_SHA="probe", RECEIVER_SHA=revision, FAIL_PROBE=fail,
+                             MOQ_BG_NET_LOSS_S=seconds),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
+                self.assertEqual((pathlib.Path(d) / "probe-called").exists(), expected != 1)
+                out = pathlib.Path(d) / "android-moq-probe"
+                log = out / "logs/source-revisions.txt"
+                evidence = out / "evidence/source-revisions.txt"
+                self.assertEqual(log.exists(), expected != 1)
+                self.assertEqual(evidence.exists(), expected == 0)
+                if log.exists():
+                    self.assertIn(f"receiver={revision}\n", log.read_text())
+                    self.assertRegex(log.read_text(), r"probe_patch_sha256=[0-9a-f]{64}\n")
+                    self.assertIn(f"network_loss_seconds={seconds}\n", log.read_text())
+                if evidence.exists():
+                    self.assertEqual(log.read_bytes(), evidence.read_bytes())
 
 
 def dump(*nodes, package=APP):
@@ -77,6 +184,20 @@ class ReleaseTests(unittest.TestCase):
             for member in ("classes_dex", "AndroidManifest_xml"):
                 with self.assertRaises(cs.es.Fail):
                     cs.release_is_fixture_free(self.apk(tmp, **{member: b"..FixtureShellActivity.."}))
+
+    def test_live_lab_in_dex_or_manifest_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for marker in (b"LiveLabActivity", b"LiveLabInstaller", b"Lstudio/conspect/cast/tv/live/lab/X;"):
+                for member in ("classes_dex", "AndroidManifest_xml"):
+                    with self.assertRaises(cs.es.Fail):
+                        cs.release_is_fixture_free(self.apk(tmp, **{member: b".." + marker + b".."}))
+
+    def test_live_layout_fixture_is_refused_but_release_provider_is_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cs.release_is_fixture_free(self.apk(tmp, classes_dex=b"LiveLayoutOverrides LiveLayoutOverride"))
+            for member in ("classes_dex", "classes2_dex", "AndroidManifest_xml"):
+                with self.assertRaises(cs.es.Fail):
+                    cs.release_is_fixture_free(self.apk(tmp, **{member: b"Lstudio/conspect/cast/tv/live/ui/LiveLayoutFixture;"}))
 
     def test_fixture_source_only_in_debug_or_test(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -139,6 +260,16 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn("Fixture", (ROOT / "clients/androidtv/app/src/main/AndroidManifest.xml").read_text())
         self.assertTrue(cs.SHELL.endswith(".link.ShellActivity"))
 
+    def test_live_lab_requires_privileged_shell_permission(self):
+        from xml.etree import ElementTree
+
+        manifest = ElementTree.parse(ROOT / "clients/androidtv/app/src/debug/AndroidManifest.xml")
+        android = "{http://schemas.android.com/apk/res/android}"
+        lab, = [activity for activity in manifest.findall("./application/activity")
+                if activity.get(android + "name") == ".live.lab.LiveLabActivity"]
+        self.assertEqual(lab.get(android + "permission"), "android.permission.DUMP")
+        self.assertEqual(lab.get(android + "exported"), "true")
+
     @unittest.skipIf(yaml is None, "PyYAML not installed")
     def test_workflow_is_manual_secretless_and_uploads_only_on_success(self):
         path = ROOT / ".github/workflows/android-tv-capture.yml"
@@ -151,8 +282,14 @@ class ContractTests(unittest.TestCase):
         self.assertIn("inputs.shell_form == 'none'", capture)  # the TV job is skipped for a shell dispatch
         self.assertEqual(workflow[True]["workflow_dispatch"]["inputs"]["shell_form"]["default"], "none")
         self.assertEqual(workflow["permissions"], {"contents": "read"})
-        self.assertNotIn("secrets.", text)
-        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets.", yaml.safe_dump({
+            **workflow, "jobs": {name: value for name, value in workflow["jobs"].items() if name != "moq-probe"},
+        }))
+        moq = workflow["jobs"]["moq-probe"]
+        login = next(s for s in moq["steps"] if s.get("uses", "").startswith("docker/login-action@"))
+        self.assertEqual(login["with"]["registry"], "ghcr.io")
+        self.assertEqual(login["with"]["password"], "${{ secrets.GITHUB_TOKEN }}")
+        self.assertEqual(text.count("secrets."), 1)
         self.assertNotIn("--licenses", text)
         steps = workflow["jobs"]["shell"]["steps"]
         uploads = {s["if"]: s["with"]["path"] for s in steps if "upload-artifact" in s.get("uses", "")}

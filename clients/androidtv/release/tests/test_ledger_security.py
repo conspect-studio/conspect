@@ -476,7 +476,8 @@ class Repo(Tmp):
         self.git(self.dir, "init", "-q", "--bare", "-b", BRANCH, str(self.remote))
         seed = self.clone("seed")
         self.git(seed, "checkout", "-q", "-B", BRANCH)
-        boot = row(self.boot_code, "committed", tag="android/v0.1.0", bootstrap=True, verified=True)
+        boot = row(self.boot_code, "committed", tag="android/v0.1.0", bootstrap=True, verified=True,
+                   tracks=["qa", "tv:qa"], tvSameCode="accepted")
         self.commit(seed, {f"ledger/{PKG}/{self.boot_code}.json": pr.Ledger.encode(boot).decode()})
         self.co = self.clone("co")
         # The packaged helper trusts only the remote pinned beside it: run a copy that pins the fixture remote.
@@ -748,6 +749,67 @@ class CliContract(Repo):
         self.assertEqual(json.loads(out), json.loads(ev.read_text()))
         self.assertEqual(self.git(self.remote, "rev-list", "--count", BRANCH), "4")
 
+    def test_play_commit_with_unconfirmed_ledger_retains_failure_evidence(self):
+        ev = self.dir / "evidence.json"
+        put = pr.Ledger.put
+
+        def refuse_final(ledger, row):
+            if row["state"] == "committed":
+                raise pr.Refused("private helper error")
+            put(ledger, row)
+
+        with mock.patch.object(pr.Ledger, "put", refuse_final):
+            rc, out, err = self.run_publish("--evidence", str(ev))
+        self.assertEqual(rc, pr.EXIT_REFUSED)
+        self.assertEqual(self.play.calls.count("commit"), 1)
+        self.assertIn("Play committed", err)
+        result = json.loads(out)
+        self.assertEqual(result, json.loads(ev.read_text()))
+        self.assertNotIn("private helper error", out)
+        self.assertEqual(result["status"], "play-committed-ledger-unconfirmed")
+        self.assertEqual(result["writes"][-1], "commit")
+        self.assertEqual(result["playSha256"], self.play.bundles[result["versionCode"]])
+
+    def test_final_ledger_os_error_without_evidence_file_still_reports_commit(self):
+        put = pr.Ledger.put
+
+        def fail_final(ledger, row):
+            if row["state"] == "committed":
+                raise OSError("private filesystem path")
+            put(ledger, row)
+
+        with mock.patch.object(pr.Ledger, "put", fail_final):
+            rc, out, err = self.run_publish()
+        self.assertEqual(rc, pr.EXIT_REFUSED)
+        self.assertNotIn("private filesystem path", out + err)
+        self.assertIn("reconcile before retry", err)
+        result = json.loads(out)
+        self.assertEqual(result["status"], "play-committed-ledger-unconfirmed")
+        self.assertEqual(result["playSha256"], self.play.bundles[result["versionCode"]])
+        self.assertEqual(set(result["tracks"]), {"qa", "tv:qa"})
+        self.assertTrue(result["editId"])
+        self.assertEqual(self.play.calls.count("commit"), 1)
+
+    def test_final_sync_decode_failure_preserves_commit_evidence(self):
+        ev = self.dir / "evidence.json"
+        put = pr.Ledger.put
+
+        def fail_sync(row):
+            raise UnicodeDecodeError("utf8", b"\xff", 0, 1, "private helper output")
+
+        def intercept(ledger, row):
+            if row["state"] == "committed":
+                ledger.sync = fail_sync
+            put(ledger, row)
+
+        with mock.patch.object(pr.Ledger, "put", intercept):
+            rc, out, err = self.run_publish("--evidence", str(ev))
+        self.assertEqual(rc, pr.EXIT_REFUSED)
+        self.assertEqual(self.play.calls.count("commit"), 1)
+        self.assertNotIn("private helper output", out + err)
+        self.assertEqual(json.loads(out), json.loads(ev.read_text()))
+        self.assertEqual(json.loads(out)["status"], "play-committed-ledger-unconfirmed")
+
     def test_unusable_evidence_path_stops_before_any_write(self):
         before = self.remote_head()
         for path in (self.co / "e.json", self.dir / "none" / "e.json"):
@@ -793,10 +855,48 @@ class CliContract(Repo):
         rc, _, err = self.run_publish(play=play)
         self.assertEqual((rc, play.writes()), (pr.EXIT_REFUSED, []), err)
 
+    def test_separate_tv_acceptance_requires_both_internal_tracks_before_push(self):
+        head = self.remote_head()
+        for tracks in ("qa", "tv:qa", "qa,qa", "qa,tv:qa,production", "qa,tv:qa,qa"):
+            with self.subTest(tracks=tracks):
+                rc, _, err = self.main("seed-ledger", "--ledger", str(self.co / "ledger"), "--ledger-sync", HELPER,
+                                       "--package", PKG, "--tag", "android/v0.1.1", "--sha256", "b" * 64,
+                                       "--signer-sha256", ":".join(["AB"] * 32), "--tracks", tracks,
+                                       "--console-state", "active", "--tv-same-code", "accepted")
+                self.assertEqual(rc, pr.EXIT_REFUSED, err)
+                self.assertIn("tracks", err)
+                self.assertEqual(self.remote_head(), head)
+
+    def test_seed_ledger_refuses_blank_state_and_bad_unsigned_digest(self):
+        head = self.remote_head()
+        args = ("seed-ledger", "--ledger", str(self.co / "ledger"), "--ledger-sync", HELPER, "--package", PKG,
+                "--tag", "android/v0.1.1", "--sha256", "b" * 64, "--signer-sha256", ":".join(["AB"] * 32),
+                "--tracks", "qa,tv:qa", "--tv-same-code", "accepted")
+        for extra, message in ((["--console-state", " "], "observed Console state"),
+                               (["--console-state", "active", "--unsigned-sha256", "bad"], "unsigned sha256")):
+            rc, _, err = self.main(*args, *extra)
+            self.assertEqual(rc, pr.EXIT_REFUSED, err)
+            self.assertIn(message, err)
+            self.assertEqual(self.remote_head(), head)
+
+    def test_seed_ledger_refuses_phone_only_shared_track_and_wrong_package(self):
+        head = self.remote_head()
+        for pkg, tracks, evidence, message in (
+            (PKG, "qa", "shared-track", "shared-track bootstrap"),
+            ("studio.conspect.other", "qa,tv:qa", "accepted", "bootstrap package"),
+        ):
+            rc, _, err = self.main("seed-ledger", "--ledger", str(self.co / "ledger"), "--ledger-sync", HELPER,
+                                   "--package", pkg, "--tag", "android/v0.1.1", "--sha256", "b" * 64,
+                                   "--signer-sha256", ":".join(["AB"] * 32), "--tracks", tracks,
+                                   "--console-state", "active", "--tv-same-code", evidence)
+            self.assertEqual(rc, pr.EXIT_REFUSED, err)
+            self.assertIn(message, err)
+            self.assertEqual(self.remote_head(), head)
+
     def test_seed_ledger_pushes_and_refuses_a_second_seed(self):
         args = ("seed-ledger", "--ledger", str(self.co / "ledger"), "--ledger-sync", HELPER, "--package", PKG,
                 "--tag", "android/v0.1.1", "--sha256", "b" * 64, "--signer-sha256", ":".join(["AB"] * 32),
-                "--tracks", "qa", "--console-state", "s", "--tv-same-code", "accepted")
+                "--tracks", "qa,tv:qa", "--console-state", "s", "--tv-same-code", "accepted")
         self.assertEqual(self.main(*args)[0], pr.EXIT_OK)
         head = self.remote_head()
         self.assertEqual(self.main(*args)[0], pr.EXIT_REFUSED)

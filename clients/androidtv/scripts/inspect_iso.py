@@ -63,7 +63,7 @@ class AudioStats:
         self.last = pictures.last * pictures.scale
         self.end = self.first
         self.first_covered = self.last_covered = None
-        self.gaps = self.longest_gap = 0
+        self.gaps = self.longest_gap = self.longest_after_lead = 0
 
     def add(self, pts, count):
         if count <= 0 or (self.previous is not None and pts <= self.previous):
@@ -75,6 +75,8 @@ class AudioStats:
         left = min(self.last, max(self.end, start))
         if left > self.end:
             self.gaps += 1
+            if self.first_covered is not None:
+                self.longest_after_lead = max(self.longest_after_lead, left - self.end)
             self.longest_gap = max(self.longest_gap, left - self.end)
         self.end = max(left, min(stop, self.last))
         if self.end > left:
@@ -98,13 +100,13 @@ class AudioStats:
         return math.ceil((self.last - self.first - self.supplied) * 1_000_000)
 
 
-def profile(streams, mic):
+def profile(streams, mic, size=('1280', '720')):
     video = [s for s in streams if s.get('codec_type') == 'video']
     audio = [s for s in streams if s.get('codec_type') == 'audio']
     if len(streams) != 1 + int(mic) or len(video) != 1 or len(audio) != int(mic):
         raise ValueError('unexpected tracks')
     v = video[0]
-    if v.get('codec_name') != 'h264' or (str(v.get('width')), str(v.get('height'))) != ('1280', '720'):
+    if v.get('codec_name') != 'h264' or (str(v.get('width')), str(v.get('height'))) != size:
         raise ValueError('unexpected picture profile')
     if mic and (audio[0].get('codec_name') != 'aac' or audio[0].get('sample_rate') != '48000'):
         raise ValueError('unexpected audio profile')
@@ -180,7 +182,10 @@ def _picture_runs(source, expected):
     return dict(identical_adjacent_pairs=pairs, longest_identical_run_frames=longest)
 
 
-def inspect(path, mic, minimum_span=None, *, require_signal=False, compare_pictures=False, require_ordered_video=False):
+def inspect(path, mic, minimum_span=None, *, require_signal=False, compare_pictures=False, require_ordered_video=False,
+            size='1280x720'):
+    """[size]: the picture size the recording was asked for, WxH (lead, run 51949868154: the 320x180 headroom take
+    was refused as 'unexpected picture profile'). Every other caller records 1280x720."""
     if require_signal and not mic:
         raise ValueError('signal check requires microphone audio')
     if minimum_span is not None and (type(minimum_span) is not int or minimum_span <= 0):
@@ -198,7 +203,7 @@ def inspect(path, mic, minimum_span=None, *, require_signal=False, compare_pictu
         if len(streams) >= 2:
             raise ValueError('unexpected stream count')
         streams.append(dict(field.split('=', 1) for field in line.split('|') if field))
-    pictures, audio_scale = profile(streams, mic)
+    pictures, audio_scale = profile(streams, mic, tuple(size.split('x', 1)))
     indexed = next(s.get('nb_frames') for s in streams if s['codec_type'] == 'video')
     if indexed not in (None, 'N/A') and not re.fullmatch('[1-9][0-9]*', indexed):
         raise ValueError('invalid video index count')
@@ -212,7 +217,7 @@ def inspect(path, mic, minimum_span=None, *, require_signal=False, compare_pictu
     # can also cause disagreement; flag for review rather than diagnose loss.
     result['indexed_pictures'] = None if indexed in (None, 'N/A') else int(indexed)
     result.update(audio_samples=0, uncovered_audio_us=None, audio_coverage_ok=None, signal_detected=None,
-                  audio_gap_count=None, max_audio_gap_us_ceil=None,
+                  max_post_lead_audio_gap_us_ceil=None, audio_gap_count=None, max_audio_gap_us_ceil=None,
                   leading_audio_gap_us_ceil=None, trailing_audio_gap_us_ceil=None)
     if mic:
         audio = AudioStats(audio_scale, pictures)
@@ -223,6 +228,9 @@ def inspect(path, mic, minimum_span=None, *, require_signal=False, compare_pictu
         if not audio.samples:
             raise ValueError('no decoded audio')
         span = (pictures.last - pictures.first) * pictures.scale
+        # Preserve the existing trailing-gap check even when the lead-in dominates.
+        result['max_post_lead_audio_gap_us_ceil'] = math.ceil(
+            max(audio.longest_after_lead, audio.last - audio.end) * 1_000_000)
         result['audio_gap_count'], result['max_audio_gap_us_ceil'] = audio.gap_summary()
         result['leading_audio_gap_us_ceil'], result['trailing_audio_gap_us_ceil'] = audio.edge_gaps()
         result.update(audio_samples=audio.samples, uncovered_audio_us=audio.missing_us(),

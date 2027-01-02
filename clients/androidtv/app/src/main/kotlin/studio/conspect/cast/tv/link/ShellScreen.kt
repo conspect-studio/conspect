@@ -44,6 +44,8 @@ class ShellScreen(
     /** True only for the debug fixture: its active state is a pure simulation and must say so. */
     private val simulated: Boolean = false,
     private val onOfflineSetup: (() -> Unit)? = null,
+    /** Phone and tablet: sign in to connect to engines (#1070 connected flow). Never on TV, never in the fixture. */
+    private val onSignIn: (() -> Unit)? = null,
     private val sink: (LinkEvent) -> Unit,
 ) {
     val root = LinearLayout(context).apply {
@@ -104,7 +106,7 @@ class ShellScreen(
     }
 
     /** [reviewing] shows the exact-rights approval; otherwise a pending link shows a card that opens it. */
-    fun render(s: LinkState, reviewing: Boolean) {
+    fun render(s: LinkState, reviewing: Boolean, onReturn: (() -> Unit)? = null) {
         detach()
         current = s
         root.removeAllViews(); headerView = null; accept = null; rejectButton = null; scrollView = null; hint = null; ready = null; barOuter = null
@@ -129,12 +131,17 @@ class ShellScreen(
             s.phase == Phase.LINKED -> linked(s, body, bar)
             else -> unlinked(body)
         }
+        // Keep this separate from approval actions so it does not change their order or width.
+        if (onReturn != null && !tv && !simulated) {
+            outer.addView(button(context.getString(R.string.return_to_broadcast), primary = true, onClick = onReturn),
+                LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        }
         body.setPadding(pad, dp(12), pad, dp(28))
         scroll.addView(body)
         scroll.isVerticalFadingEdgeEnabled = true; scroll.setFadingEdgeLength(dp(28)) // a cut row reads as "more below"
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         barPinned = true
-        if (bar.childCount > 0) {
+        if (bar.childCount > 0 || outer.childCount > 1) {
             root.addView(outer, LinearLayout.LayoutParams(-1, -2))
         } else barOuter = null
         applySafe()
@@ -185,6 +192,11 @@ class ShellScreen(
         }
         body.addView(panel)
         if (setup != null) text(body, R.string.shell_unlinked_body)
+        onSignIn?.takeUnless { tv || simulated }?.let { go ->
+            val entry = button(context.getString(R.string.connected_sign_in), onClick = go)
+            val width = if (form == FormFactor.TABLET) dp(320) else LinearLayout.LayoutParams.MATCH_PARENT
+            body.addView(entry, LinearLayout.LayoutParams(width, -2).apply { topMargin = dp(16) })
+        }
     }
 
     private fun pendingCard(s: LinkState, body: LinearLayout, bar: LinearLayout) {

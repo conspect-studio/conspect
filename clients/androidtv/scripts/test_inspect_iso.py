@@ -92,6 +92,16 @@ class TimingTests(unittest.TestCase):
             self.assertEqual(report['identical_adjacent_pairs'], 1 if compare else None)
             self.assertEqual(report['longest_identical_run_frames'], 2 if compare else None)
 
+    def test_leading_gap_does_not_mask_smaller_packet_hole(self):
+        pictures = iso.PictureStats('1/48000')
+        pictures.add(0)
+        pictures.add(48000)
+        audio = iso.AudioStats('1/48000', pictures)
+        audio.add(4800, 4800)
+        audio.add(13440, 34560)
+        self.assertEqual(audio.gap_summary(), (2, 100000))
+        self.assertEqual(audio.longest_after_lead * 1000000, 80000)
+
     def test_equal_uncovered_totals_can_hide_different_longest_gaps(self):
         pictures = iso.PictureStats('1/48000')
         pictures.add(48000)
@@ -210,6 +220,16 @@ class TimingTests(unittest.TestCase):
                              ([v, dict(a, sample_rate='44100')], True)]:
             with self.assertRaises(ValueError):
                 iso.profile(streams, mic)
+
+    def test_the_asked_size_passes_and_only_that_size(self):
+        # Lead, run 51949868154: the 320x180 headroom take was refused as 'unexpected picture profile'.
+        v = dict(codec_type='video', codec_name='h264', width=320, height=180, time_base='1/30')
+        a = dict(codec_type='audio', codec_name='aac', sample_rate='48000', time_base='1/48000')
+        iso.profile([v, a], True, ('320', '180'))
+        with self.assertRaises(ValueError):
+            iso.profile([v, a], True)  # the default is still 1280x720
+        with self.assertRaises(ValueError):
+            iso.profile([dict(v, width=1280, height=720), a], True, ('320', '180'))
 
 
 @unittest.skipUnless(shutil.which('ffprobe') and shutil.which('ffmpeg'), 'requires local FFmpeg tools')

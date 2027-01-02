@@ -240,10 +240,15 @@ class IsoLibraryActivity : Activity() {
             item(column(14).apply {
                 background = shape(card)
                 item(status(row.outcome, 18), 0)
-                row.outcome.reason?.let { item(text(getString(it)), 8) }
+                val reason = if (row.clip == null && !row.canExportRaw) S.iso_library_no_export else row.outcome.reason
+                reason?.let { item(text(getString(it)), 8) }
             })
             if (preview == null) {
                 item(text(getString(S.iso_library_keep)), 24)
+                if (row.canExportRaw) {
+                    item(button(S.iso_library_export_raw) { chooseRawDestination(row) }, 20)
+                    item(text(getString(S.iso_library_copy_hint)), 8)
+                }
             } else {
                 val surface = PlayerView(context).apply {
                     useController = false
@@ -353,8 +358,40 @@ class IsoLibraryActivity : Activity() {
         }
     }
 
+    private fun chooseRawDestination(row: LibraryRow) {
+        pendingExport = row.id
+        try {
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "video/mp4"
+                putExtra(Intent.EXTRA_TITLE, "Conspect-${row.shortId}-needs-repair.mp4")
+            }, EXPORT_RAW)
+        } catch (_: RuntimeException) {
+            pendingExport = null
+            notice(S.iso_library_export_error)
+        }
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == EXPORT_RAW) {
+            val id = pendingExport ?: return
+            pendingExport = null
+            val uri = data?.data
+            if (resultCode != RESULT_OK || uri?.scheme != "content" || uri.authority.isNullOrBlank()) {
+                if (resultCode == RESULT_OK) notice(S.iso_library_export_error)
+                load(id, id, true)
+                return
+            }
+            progress(S.iso_library_copying)
+            val resolver = applicationContext.contentResolver
+            controller.export({ it.openNeedsRepair(id) }, { source ->
+                source.copyTo { checkNotNull(resolver.openOutputStream(uri, "wt")) }
+            }) { result ->
+                if (alive) { notice(if (result.isSuccess) S.iso_library_exported else S.iso_library_export_error); load(id, id, true) }
+            }
+            return
+        }
         if (requestCode != EXPORT) return
         val id = pendingExport ?: return
         pendingExport = null
@@ -368,13 +405,14 @@ class IsoLibraryActivity : Activity() {
         }
         progress(S.iso_library_copying)
         val resolver = applicationContext.contentResolver
-        controller.library({ store ->
+        val audio = snapshot.getBoolean("audio")
+        controller.export({ store ->
             val expected = IsoClipStore.Clip(id, snapshot.getLong("bytes"), snapshot.getLong("modified"),
                 IsoClipStore.Status.valueOf(checkNotNull(snapshot.getString("status"))),
                 if (snapshot.containsKey("microphone")) snapshot.getBoolean("microphone") else null)
-            store.exportVerified(expected, snapshot.getBoolean("audio")) {
-                checkNotNull(resolver.openOutputStream(uri, "wt"))
-            }
+            store.openVerified(expected, audio)
+        }, { source ->
+            source.copyVerified(audio) { checkNotNull(resolver.openOutputStream(uri, "wt")) }
         }) { result ->
             if (alive) {
                 notice(if (result.isSuccess) S.iso_library_exported else S.iso_library_export_error)
@@ -424,7 +462,7 @@ class IsoLibraryActivity : Activity() {
         if (!working && selected != null && page != null) showList(selected) else finish()
     }
 
-    private companion object { const val EXPORT = 860 }
+    private companion object { const val EXPORT = 860; const val EXPORT_RAW = 861 }
 }
 
 internal fun exportIntent(row: LibraryRow): Intent {

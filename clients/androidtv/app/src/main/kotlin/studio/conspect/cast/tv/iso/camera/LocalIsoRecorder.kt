@@ -164,7 +164,8 @@ class LocalIsoRecorder private constructor(private val camera: CameraRun) {
         camera.stopIsoKeepingLive(onIsoFinished)
 }
 
-private val cameraGate = CameraGate()
+/** One owner of the camera at a time: the ISO recorder or the live camera source (#1070). */
+internal val cameraGate = CameraGate()
 
 // Camera2 cannot cancel a pending open. Receive device callbacks on a stable looper so even
 // a camera delivered after the worker's deadline is closed, never configured. Detaching drops

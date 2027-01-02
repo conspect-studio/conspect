@@ -43,7 +43,7 @@ import java.util.concurrent.FutureTask
 class IsoLibraryReviewTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val app = instrumentation.targetContext
-    private val shots = File(app.cacheDir, "iso-review")
+    private lateinit var shots: File
     private data class Case(val name: String, val status: Status?, val label: Int, val reason: Int? = null)
     private val cases = listOf(
         Case("normal", Status.COMPLETE, S.iso_library_saved),
@@ -52,6 +52,7 @@ class IsoLibraryReviewTest {
         Case("recovered", Status.RECOVERED, S.iso_library_recovered, S.iso_library_recovered_reason),
         Case("unknown", Status.UNKNOWN, S.iso_library_unknown, S.iso_library_unknown_reason),
         Case("unplayable", null, S.iso_library_incomplete, S.iso_library_reason),
+        Case("no-export", null, S.iso_library_incomplete, S.iso_library_no_export),
     )
     private fun Case.id() = "8600000${cases.indexOf(this) + 1}-0000-4000-8000-000000000000"
     private fun Case.title() = app.getString(S.iso_library_take, id().take(8))
@@ -66,13 +67,20 @@ class IsoLibraryReviewTest {
         val tablet = app.resources.configuration.smallestScreenWidthDp >= 600
         check(args.getString("isoForm") == if (tablet) "tablet" else "phone")
         check(app.checkSelfPermission(CAMERA) == PERMISSION_DENIED && app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_DENIED)
+        val scale = args.getString("isoScale") ?: "1.0"
+        check(scale == "1.0" || scale == "2.0")
+        val large = scale == "2.0"
+        shots = File(app.cacheDir, if (large) "iso-review-large" else "iso-review")
         check(shots.mkdir())
         val store = seed()
         val initial = store.list()
         try {
-            for (case in cases) ActivityScenario.launch(IsoLibraryActivity::class.java).use { scenario ->
+            for (case in cases.filter { !large || it.status == null }) ActivityScenario.launch(IsoLibraryActivity::class.java).use { scenario ->
                 lateinit var root: View
-                scenario.onActivity { root = it.window.decorView }
+                scenario.onActivity {
+                    check(it.resources.configuration.fontScale == scale.toFloat())
+                    root = it.window.decorView
+                }
                 await(root) { views -> cases.all { item ->
                     val row = views.singleOrNull { it.tag == item.id() }
                     row != null && row.tree().has(item.title()) && row.tree().has(app.getString(item.label))
@@ -86,6 +94,7 @@ class IsoLibraryReviewTest {
                 val label = app.getString(case.label)
                 val reason = case.reason?.let { app.getString(it) }
                 val export = app.getString(S.iso_library_export)
+                val rawExport = app.getString(S.iso_library_export_raw)
                 await(root) { views ->
                     if (!views.has(app.getString(S.iso_library_delete))) return@await false
                     val title = views.filterIsInstance<TextView>().single { it.text.toString() == case.title() }
@@ -96,8 +105,25 @@ class IsoLibraryReviewTest {
                     val playable = case.status != null
                     views.visible(case.title()) && views.visible(label) && (reason == null || views.visible(reason)) &&
                         views.has(export) == playable && views.has(app.getString(S.iso_library_silent)) == playable &&
+                        (if (playable || case.reason == S.iso_library_no_export) !views.has(rawExport) else views.filterIsInstance<Button>()
+                            .singleOrNull { it.text.toString() == rawExport }?.let { it.fullyVisible() && it.isEnabled && it.isClickable } == true) &&
                         views.filterIsInstance<Button>().any { it.text.startsWith(app.getString(S.iso_library_play)) } == playable &&
                         (playable || views.has(app.getString(S.iso_library_keep)))
+                }
+                if (case.name == "no-export") {
+                    val delete = app.getString(S.iso_library_delete)
+                    val cancel = app.getString(S.iso_library_cancel)
+                    await(root) { it.button(delete).click() }
+                    capture("repair-delete-confirm", root, dialog = true) { views ->
+                        views.visible(app.getString(S.iso_library_confirm, case.title())) &&
+                            views.visible(app.getString(S.iso_library_explain)) &&
+                            views.visible(app.getString(S.iso_library_permanent)) &&
+                            views.visible(cancel) && views.button(cancel).hasFocus()
+                    }
+                    await(root, dialog = true) { it.button(cancel).click() }
+                    capture("repair-delete-cancel", root) { views ->
+                        views.visible(delete) && views.button(delete).hasFocus() && views.has(case.title())
+                    }
                 }
                 if (case.status == Status.INTERRUPTED) {
                     await(root) { views -> views.button(export).click() }
@@ -113,15 +139,17 @@ class IsoLibraryReviewTest {
                     }
                 }
             }
-            check(initial == store.list() && store.incompleteIds() == listOf(cases.last().id()))
+            check(initial == store.list() && store.incompleteIds().sorted() == cases.filter { it.status == null }.map { it.id() })
         } finally {
             cases.forEach { check(store.delete(it.id())) }
         }
-        reviewChoices(both = true)
-        reviewChoices(both = false)
-        reviewActive(fileOnly = false)
-        reviewActive(fileOnly = true)
-        checkRetiredSetup()
+        if (!large) {
+            reviewChoices(both = true)
+            reviewChoices(both = false)
+            reviewActive(fileOnly = false)
+            reviewActive(fileOnly = true)
+            checkRetiredSetup()
+        }
         check(store.list().isEmpty() && store.incompleteIds().isEmpty())
         check(app.checkSelfPermission(CAMERA) == PERMISSION_DENIED && app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_DENIED)
     }
@@ -265,7 +293,11 @@ class IsoLibraryReviewTest {
             val dir = File(root, case.id())
             check(dir.mkdir())
             val file = File(dir, "pending-silent.mp4")
-            file.writeBytes(if (case.status == null) bytes.copyOf(32) else bytes)
+            file.writeBytes(when {
+                case.reason == S.iso_library_no_export -> byteArrayOf()
+                case.status == null -> bytes.copyOf(32)
+                else -> bytes
+            })
             check(file.setLastModified(1_735_732_800_000L - index * 60_000L))
             if (case.status != null && case.status != Status.RECOVERED) {
                 check(store.publish(case.id(), case.status)?.status == case.status)
@@ -273,7 +305,9 @@ class IsoLibraryReviewTest {
         }
         check(store.recover().single().status == Status.RECOVERED)
         check(store.list().map { it.status } == cases.mapNotNull { it.status })
-        check(store.incompleteIds() == listOf(cases.last().id()))
+        check(store.incompleteIds().sorted() == cases.filter { it.status == null }.map { it.id() })
+        check(store.needsRepairBytes(cases.single { it.name == "unplayable" }.id()) == 32L)
+        check(store.needsRepairBytes(cases.single { it.name == "no-export" }.id()) == 0L)
         return store
     }
 

@@ -52,6 +52,11 @@ class TsContinuityDetector {
         return (buf[p + 3].toInt() and 0xf0) == 0xe0 // video stream ids 0xE0..0xEF
     }
 
+    /** Packets are known to be missing here: the next counter says nothing about them. */
+    fun discontinuity() {
+        last = -1
+    }
+
     fun reset() {
         videoPid = -1
         last = -1
@@ -112,6 +117,17 @@ class TsIdrFilter(private val nowMs: () -> Long = { System.nanoTime() / 1_000_00
         if (detector.videoPid < 0 || dropping || nowMs() - lastRecoveryMs < MERGE_MS) return false
         beginDropping()
         return true
+    }
+
+    /**
+     * At least one whole message is missing between the last [process] call and the next. The held unit may lack its
+     * end, so it is never released; a unit that starts after this point is judged on its own.
+     */
+    fun messageLost() {
+        partialLength = 0
+        if (detector.videoPid < 0) return // nothing to damage yet
+        detector.discontinuity()
+        if (dropping) clearPending() else beginDropping()
     }
 
     private fun beginDropping() {

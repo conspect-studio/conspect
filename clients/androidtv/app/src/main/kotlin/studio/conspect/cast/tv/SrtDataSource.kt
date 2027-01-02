@@ -60,13 +60,38 @@ private class SocketLink(private val s: SrtSocket) : SrtLink {
     }
 }
 
+/** The same socket received from through [SrtMessages], with the same outcomes as [SocketLink]. */
+internal class SequencedLink(
+    private val messages: SrtMessages,
+    private val timedOut: () -> Boolean,
+    private val closeSocket: () -> Unit,
+) : SrtLink {
+    @Volatile
+    private var closed = false
+
+    override fun recv(buf: ByteArray): Int {
+        if (closed) throw IOException("srt closed") // the handle is a bare number: never use it after close
+        val n = messages.receive(buf)
+        if (n > 0) return n
+        if (n == 0) throw IOException("srt closed")
+        if (timedOut()) throw SrtTimeout() // libsrt's last error is per thread: ask before any other call
+        throw IOException("srt read failed")
+    }
+
+    override fun close() {
+        closed = true
+        runCatching(closeSocket)
+    }
+}
+
 /**
  * Reads SRT payload (MPEG-TS) straight into the player's buffer: no queue of the app between libsrt and the
  * player (ADR-0114 "Receiver buffers"). The reader holds at most one message. libsrt has a 500 ms receive timeout,
  * so a silent peer never pins the loader thread: between timeouts the reader checks cancel and interruption, and
  * [close] closes the socket.
  *
- * Loss (libsrt's receive-drop counter, or a continuity gap of the video packets) starts a discard-to-IDR in the
+ * Loss (a jump in the SRT packet sequence, or a continuity gap of the video packets; without sequences, see
+ * [SrtDropGuard]) starts a discard-to-IDR in the
  * [TsIdrFilter]: the connection and the one-time sid are kept, video is dropped until the next IDR access unit,
  * and [Events.onLoss] is told once per recovery.
  */
@@ -74,6 +99,7 @@ private class SocketLink(private val s: SrtSocket) : SrtLink {
 class SrtDataSource(
     private val config: SrtConfig,
     private val events: Events,
+    private val sequences: SrtSequenceAccess = SrtSequenceAccess.app,
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     interface Events {
@@ -86,9 +112,10 @@ class SrtDataSource(
 
     private var socket: SrtSocket? = null
     private var reader: SrtReader? = null
-    private val filter = TsIdrFilter()
-    private var lastDrops = 0
-    private var lastStatsAtMs = 0L
+
+    /** Whether the open connection judges loss by packet sequence; false is the drop-counter fallback. */
+    internal var sequenced = false
+        private set
 
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
@@ -113,15 +140,14 @@ class SrtDataSource(
             throw IOException("srt connect failed: ${e.javaClass.simpleName}")
         }
         socket = s
-        filter.reset()
-        lastDrops = 0
-        lastStatsAtMs = 0
-        reader = SrtReader(SocketLink(s)) { buf, n ->
-            val before = filter.recoveries
-            val out = filter.process(buf, 0, n)
-            if (filter.recoveries != before) events.onLoss()
-            checkDrops(s)
-            out
+        val messages = sequences.open(s)
+        sequenced = messages != null
+        reader = if (messages != null) {
+            val link = SequencedLink(messages, { SrtError.lastError == ErrorType.ETIMEOUT }, s::close)
+            SrtReader(link, SrtLossGuard(messages::sequence, events::onLoss)::process)
+        } else {
+            val drops = { s.bistats(false, true).pktRcvDropTotal }
+            SrtReader(SocketLink(s), SrtDropGuard(drops, events::onLoss, android.os.SystemClock::elapsedRealtime)::process)
         }
         transferStarted(dataSpec)
         return C.LENGTH_UNSET.toLong()
@@ -132,19 +158,6 @@ class SrtDataSource(
         val n = r.read(buffer, offset, length)
         if (n > 0) bytesTransferred(n)
         return if (n < 0) C.RESULT_END_OF_INPUT else n
-    }
-
-    private fun checkDrops(s: SrtSocket) {
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (now - lastStatsAtMs < STATS_EVERY_MS) return
-        lastStatsAtMs = now
-        try {
-            val drops = s.bistats(false, true).pktRcvDropTotal
-            if (drops > lastDrops && filter.resync()) events.onLoss() // merged into a recovery already counted
-            lastDrops = drops
-        } catch (e: Exception) {
-            // statistics are advisory
-        }
     }
 
     override fun getUri(): Uri = Uri.parse("srt://cast")
@@ -158,9 +171,5 @@ class SrtDataSource(
         } finally {
             if (r != null) transferEnded()
         }
-    }
-
-    companion object {
-        const val STATS_EVERY_MS = 250L
     }
 }

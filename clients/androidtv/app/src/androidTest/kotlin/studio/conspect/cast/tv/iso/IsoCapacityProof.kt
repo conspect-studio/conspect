@@ -61,7 +61,7 @@ internal class IsoCapacityProof(private val stall: Boolean) {
                 scenario.onActivity {
                     controller = IsoController({ store }, ::capacity,
                         { mic -> !mic && context.checkSelfPermission(CAMERA) == PERMISSION_GRANTED },
-                        SystemClock::elapsedRealtime, disk, { main.post(it) }, { main.postDelayed(it, 1000) }
+                        SystemClock::elapsedRealtime, disk, { error("unexpected export") }, { main.post(it) }, { main.postDelayed(it, 1000) }
                     ) { options, onStart, finish ->
                         val recorder = LocalIsoRecorder.startFromLocalAction(context, options.cameraId, options.output,
                             options.isForeground, options.microphone, {

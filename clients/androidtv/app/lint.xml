@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<lint>
+    <!-- #1070: the OAuth redirect is the RFC 8252 7.1 private-use scheme form
+         studio.conspect.cast.tv:/oauth2/callback, with no host by design; it is not a web or App Link. Kept out of
+         the manifest so inspect_iso_manifest can pin that <data> element's attributes exactly. -->
+    <issue id="AppLinkUrlError">
+        <ignore path="src/main/AndroidManifest.xml" />
+    </issue>
+</lint>

@@ -383,7 +383,7 @@ class PlayApi(Protocol):
     def edit_insert(self) -> str: ...
     def edit_delete(self, edit: str) -> None: ...
     def bundles_list(self, edit: str) -> list[dict[str, Any]]: ...
-    def bundles_upload(self, edit: str, aab: Path) -> dict[str, Any]: ...
+    def bundles_upload(self, edit: str, data: bytes) -> dict[str, Any]: ...
     def tracks_list(self, edit: str) -> list[dict[str, Any]]: ...
     def track_update(self, edit: str, track: str, body: dict[str, Any]) -> dict[str, Any]: ...
     def edit_validate(self, edit: str) -> None: ...
@@ -428,9 +428,9 @@ class HttpPlayApi:
     def bundles_list(self, edit: str) -> list[dict[str, Any]]:
         return self._call("GET", f"{self._app()}/edits/{edit}/bundles").get("bundles", [])
 
-    def bundles_upload(self, edit: str, aab: Path) -> dict[str, Any]:
+    def bundles_upload(self, edit: str, data: bytes) -> dict[str, Any]:
         url = f"{self.UPLOAD}/{urllib.parse.quote(self.package)}/edits/{edit}/bundles?uploadType=media"
-        return self._call("POST", url, data=aab.read_bytes(), ctype="application/octet-stream", timeout=900)
+        return self._call("POST", url, data=data, ctype="application/octet-stream", timeout=900)
 
     def tracks_list(self, edit: str) -> list[dict[str, Any]]:
         return self._call("GET", f"{self._app()}/edits/{edit}/tracks").get("tracks", [])
@@ -498,6 +498,12 @@ class Outcome:
     status: str  # noop | published | pending
     writes: list[str]
     evidence: dict[str, Any]
+
+
+class LedgerUnconfirmed(Refused):
+    def __init__(self, outcome: Outcome, cause: Exception):
+        super().__init__(f"Play committed but the final ledger write is unconfirmed: {cause}")
+        self.outcome = outcome
 
 
 def _codes(release: dict[str, Any]) -> set[int]:
@@ -572,6 +578,11 @@ def _edit_track_guard(manifest: Manifest, tracks: dict[str, dict[str, Any]]) -> 
                 raise Refused(f"{track} already holds higher code(s) {higher}; never demote")
 
 
+def _validate_unsigned_digest(value: str | None) -> None:
+    if value is not None and not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise Refused("unsigned sha256 must be 64 lowercase hex")
+
+
 def publish(
     manifest: Manifest,
     aab: Path | None,
@@ -591,6 +602,7 @@ def publish(
     """
     if dry_run and verify:
         raise Refused("dry run and verify exclude each other: verify opens an edit")
+    _validate_unsigned_digest(unsigned_sha256)
     now = now or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     pkg, code = manifest.package, manifest.version_code
     if manifest.bootstrap_only:
@@ -601,6 +613,10 @@ def publish(
     boot = ledger.bootstrap_row(pkg)
     if boot is None:
         raise Refused(f"no verified bootstrap ledger row for {pkg}: complete runbook step 5 and seed-ledger first")
+    if boot.get("state") != "committed":
+        raise Refused("verified bootstrap must be in the committed state")
+    if boot.get("tvSameCode") != "accepted" or boot.get("tracks") not in (["qa", "tv:qa"], ["tv:qa", "qa"]):
+        raise Refused("verified bootstrap must record same-code acceptance on both tracks: qa,tv:qa")
     if version_for_tag(boot["tag"])[0] != boot["versionCode"]:
         raise Refused(f"version BASE changed since bootstrap: {boot['tag']} no longer maps to {boot['versionCode']}")
     row = ledger.get(pkg, code)
@@ -621,7 +637,10 @@ def publish(
             raise Refused(f"ledger binds {pkg}/{code} to unsigned {row['unsignedSha256']}, build is {unsigned_sha256}")
         if digest is not None and row["sha256"] != digest and not same_source:
             raise Refused(f"ledger binds {pkg}/{code} to {row['sha256']}, artifact is {digest}: never replace a code")
-        accepted.add(row["sha256"])
+        accepted = {row["sha256"]}
+        # Preserve the known build identity only after the caller passes the artifact guards.
+        if unsigned_sha256 is None:
+            unsigned_sha256 = row.get("unsignedSha256")
 
     # 1. Edit-free read of every target track.
     remote: dict[str, list[dict[str, Any]]] = {t: api.releases_list(t) for t in manifest.tracks}
@@ -639,7 +658,7 @@ def publish(
         # Identical re-run of a committed release: edit-free (ADR-0115: "exit without an edit"). `verify=True`
         # instead reads halt status, notes and Play's digest through a disposable edit. The summary cannot show a halt (halted releases
         # report PUBLISHED), but a halt only matters when writing, and this path writes nothing.
-        return Outcome("noop", [], {"package": pkg, "versionCode": code, "playSha256": row["sha256"], "localSha256": digest,
+        return Outcome("noop", [], {"package": pkg, "versionCode": code, "playSha256": row["sha256"], "digestSource": "committed-ledger", "localSha256": digest,
                                     "tracks": list(manifest.tracks), "verification": "edit-free summary + committed ledger"})
 
     if converged(manifest, remote):
@@ -699,6 +718,11 @@ def publish(
         else:
             if bundles and max(bundles) >= code:
                 raise Refused(f"{code} does not exceed Play's highest uploaded code {max(bundles)}")
+            if row is not None and row["sha256"] != digest:
+                raise Refused(f"Play does not show the recorded bundle for {pkg}/{code}: reconcile before retrying with a new signature")
+            data = aab.read_bytes()
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise Refused("signed bundle changed before upload")
             # Durable intent BEFORE the upload: if the runner dies after Play stores the bundle, a retry (which
             # re-signs, so has a new signed digest) still recognises this digest through the ledger.
             ledger.put(
@@ -715,7 +739,7 @@ def publish(
                     "verified": False,
                 }
             )
-            uploaded = api.bundles_upload(edit, aab)
+            uploaded = api.bundles_upload(edit, data)
             writes.append("upload")
             if int(uploaded.get("versionCode", -1)) != code or uploaded.get("sha256", "").lower() != digest:
                 raise Refused(f"upload returned {uploaded.get('versionCode')}/{uploaded.get('sha256')}, expected {code}/{digest}")
@@ -777,12 +801,15 @@ def publish(
             else:
                 raise Refused(f"commit failed and readback does not show {code}: {exc}") from exc
         row.update({"state": "committed", "updatedAt": now})
-        ledger.put(row)
-        return Outcome(
-            "published",
-            writes,
-            {"package": pkg, "versionCode": code, "playSha256": held, "localSha256": digest, "tracks": list(manifest.tracks), "editId": edit},
-        )
+        evidence = {
+            "package": pkg, "versionCode": code, "playSha256": held, "localSha256": digest,
+            "tracks": list(manifest.tracks), "editId": edit,
+        }
+        try:
+            ledger.put(row)
+        except Exception as exc:  # Play committed: retain evidence even if the sync helper returns malformed text.
+            raise LedgerUnconfirmed(Outcome("play-committed-ledger-unconfirmed", writes, evidence), exc) from exc
+        return Outcome("published", writes, evidence)
     finally:
         if not committed:
             try:
@@ -878,8 +905,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tag")
     p.add_argument("--package", default=EXPECTED_PACKAGE, help="release target; the manifest must name it")
     p.add_argument("--unsigned-sha256", help="reproducible identity of the bundle before signing")
-    p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--verify", action="store_true", help="on a converged release, also read halt status, notes and digest via a disposable edit")
+    p.add_argument("--dry-run", action="store_true", help="read Play summaries without an edit; cannot verify halt status or bundle digest")
+    p.add_argument(
+        "--verify", action="store_true",
+        help="not read-only: can publish if tracks differ; on a converged release a disposable edit checks halt status, notes and digest",
+    )
     p.add_argument("--evidence", type=Path)
     p.add_argument("--ledger-sync", required=True, help="absolute path of the packaged ledger-sync.sh")
     s = sub.add_parser("seed-ledger")
@@ -917,17 +947,36 @@ def main(argv: list[str] | None = None) -> int:
             evidence = ledger_fs.Evidence(args.evidence, checkout) if args.evidence else None
             try:
                 api = HttpPlayApi(manifest.package, access_token_from_env())
-                out = publish(
-                    manifest, args.aab, ledger, api, unsigned_sha256=args.unsigned_sha256, dry_run=args.dry_run, verify=args.verify
-                )
+                exit_code = EXIT_OK
+                try:
+                    out = publish(
+                        manifest, args.aab, ledger, api, unsigned_sha256=args.unsigned_sha256, dry_run=args.dry_run, verify=args.verify
+                    )
+                except LedgerUnconfirmed as exc:
+                    out = exc.outcome
+                    exit_code = EXIT_REFUSED
+                    print("refused: Play committed but the final ledger write is unconfirmed; reconcile before retry", file=sys.stderr)
                 result = {"status": out.status, "writes": out.writes, **out.evidence}
                 print(json.dumps(result))
                 if evidence is not None:
                     evidence.write((json.dumps(result, indent=2) + "\n").encode())
+                return exit_code
             finally:
                 if evidence is not None:
                     evidence.close()
         elif args.cmd == "seed-ledger":
+            if args.package != EXPECTED_PACKAGE:
+                raise Refused(f"bootstrap package must be {EXPECTED_PACKAGE}")
+            tracks = args.tracks.split(",")
+            if len(set(tracks)) != len(tracks) or not set(tracks) <= ALLOWED_TRACKS:
+                raise Refused("bootstrap tracks must be unique internal tracks")
+            if args.tv_same_code != "accepted":
+                raise Refused("shared-track bootstrap is not supported for this app's separate internal tracks")
+            if set(tracks) != ALLOWED_TRACKS:
+                raise Refused("separate TV acceptance requires both tracks: qa,tv:qa")
+            if not args.console_state.strip():
+                raise Refused("bootstrap requires the observed Console state")
+            _validate_unsigned_digest(args.unsigned_sha256)
             if not re.fullmatch(r"[0-9a-f]{64}", args.sha256) or not re.fullmatch(r"([0-9A-F]{2}:){31}[0-9A-F]{2}", args.signer_sha256):
                 raise Refused("sha256 must be 64 lowercase hex; signer as colon-separated uppercase SHA-256")
             code, _ = version_for_tag(args.tag)
@@ -942,7 +991,7 @@ def main(argv: list[str] | None = None) -> int:
                     "unsignedSha256": args.unsigned_sha256,
                     "tag": args.tag,
                     "signerSha256": args.signer_sha256,
-                    "tracks": args.tracks.split(","),
+                    "tracks": tracks,
                     "consoleState": args.console_state,
                     "tvSameCode": args.tv_same_code,
                     "state": "committed",
