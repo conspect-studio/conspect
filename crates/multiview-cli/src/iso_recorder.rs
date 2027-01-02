@@ -363,6 +363,8 @@ impl Recorder {
         Self::start_inner(&source.id, root, settings, Some(source.clone()))
     }
 
+    // Both paths reserve and release the same exclusive source slot.
+    #[allow(clippy::too_many_lines)]
     fn start_inner(
         id: &str,
         root: &Path,
@@ -407,7 +409,7 @@ impl Recorder {
             std::thread::Builder::new()
                 .name("multiview-iso-hevc".to_owned())
                 .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
-                    hevc::run(source, folder, Arc::clone(&progress));
+                    hevc::run(&source, &folder, &progress);
                     slot.armed.store(false, Ordering::Release);
                     progress.ended.store(true, Ordering::Release);
                     let _ = finished.try_send(());

@@ -25,7 +25,9 @@ impl Drop for Encoder {
     }
 }
 
-pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc<Shared>) {
+// Keep all child exits in the same scope as the RAII kill/reap guard.
+#[allow(clippy::too_many_lines)]
+pub(super) fn run(source: &multiview_config::Source, folder: &Path, shared: &Shared) {
     let Some(iso) = source.iso.as_ref() else {
         shared.set(
             State::Failing,
@@ -36,47 +38,39 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
     };
     let segment_seconds = iso.segment.duration_seconds.max(1);
     let retention_seconds = iso.retention.keep_duration_seconds;
-    let disk = match DiskAdmission::new(iso.disk, RecordingKind::Iso) {
-        Some(disk) => disk,
-        None => {
-            shared.set(
-                State::Failing,
-                Some("disk limits cannot be used".to_owned()),
-            );
-            shared.ended.store(true, Ordering::Release);
-            return;
-        }
+    let Some(mut disk) = DiskAdmission::new(iso.disk, RecordingKind::Iso) else {
+        shared.set(
+            State::Failing,
+            Some("disk limits cannot be used".to_owned()),
+        );
+        return;
     };
-    let (url, user_agent, referrer) = match &source.kind {
-        multiview_config::SourceKind::Hls {
-            url,
-            user_agent,
-            referrer,
-        } => (url.clone(), user_agent.clone(), referrer.clone()),
-        _ => {
-            shared.set(State::Failing, Some("source is not HLS".to_owned()));
-            shared.ended.store(true, Ordering::Release);
-            return;
-        }
+    let multiview_config::SourceKind::Hls {
+        url,
+        user_agent,
+        referrer,
+    } = &source.kind
+    else {
+        shared.set(State::Failing, Some("source is not HLS".to_owned()));
+        return;
     };
-    let mut disk = disk;
     let mut next_prune = Instant::now();
     let mut sequence = 0_u64;
     while !shared.stop.load(Ordering::Acquire) {
         if Instant::now() >= next_prune {
             if let Some(seconds) = retention_seconds {
-                super::prune_hevc(&folder, seconds);
+                super::prune_hevc(folder, seconds);
             }
             next_prune = Instant::now() + RETENTION_CHECK;
         }
-        let space = multiview_telemetry::recording_disk::probe(&folder);
+        let space = multiview_telemetry::recording_disk::probe(folder);
         let decision = match disk.check(space) {
             DiskDecision::Disarm => disk.rearm(space),
             other => other,
         };
         if decision != DiskDecision::Allow {
             shared.set(State::DiskFull, Some("disk reserve reached".to_owned()));
-            wait_or_stop(&shared, RESTART_DELAY);
+            wait_or_stop(shared, RESTART_DELAY);
             continue;
         }
 
@@ -97,17 +91,17 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
             "-http_persistent",
             "1",
         ]);
-        if let Some(ua) = &user_agent {
+        if let Some(ua) = user_agent {
             command.args(["-user_agent", ua]);
         }
-        if let Some(referrer) = &referrer {
+        if let Some(referrer) = referrer {
             command.args(["-referer", referrer]);
         }
         command.args([
             "-rw_timeout",
             "10000000",
             "-i",
-            &url,
+            url,
             "-sn",
             "-dn",
             "-c:v",
@@ -196,7 +190,7 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
                             break;
                         }
                         Ok(None) => {
-                            let space = multiview_telemetry::recording_disk::probe(&folder);
+                            let space = multiview_telemetry::recording_disk::probe(folder);
                             let admission = match disk.check(space) {
                                 DiskDecision::Disarm => disk.rearm(space),
                                 other => other,
@@ -206,7 +200,7 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
                                     .set(State::DiskFull, Some("disk reserve reached".to_owned()));
                                 break;
                             }
-                            if let Ok(entries) = std::fs::read_dir(&folder) {
+                            if let Ok(entries) = std::fs::read_dir(folder) {
                                 let newest = entries
                                     .filter_map(Result::ok)
                                     .filter_map(|entry| {
@@ -252,11 +246,11 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
                             }
                             if Instant::now() >= next_prune {
                                 if let Some(seconds) = retention_seconds {
-                                    super::prune_hevc(&folder, seconds);
+                                    super::prune_hevc(folder, seconds);
                                 }
                                 next_prune = Instant::now() + RETENTION_CHECK;
                             }
-                            wait_or_stop(&shared, Duration::from_secs(1));
+                            wait_or_stop(shared, Duration::from_secs(1));
                         }
                         Err(_) => break,
                     }
@@ -265,7 +259,7 @@ pub(super) fn run(source: multiview_config::Source, folder: PathBuf, shared: Arc
             Err(_) => shared.set(State::Failing, Some("ffmpeg could not start".to_owned())),
         }
         if !shared.stop.load(Ordering::Acquire) {
-            wait_or_stop(&shared, RESTART_DELAY);
+            wait_or_stop(shared, RESTART_DELAY);
         }
     }
     shared.set(State::Stopped, None);
