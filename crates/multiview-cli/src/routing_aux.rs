@@ -55,7 +55,7 @@ use multiview_control::preview::WallCell;
 use multiview_core::color::ColorInfo;
 use multiview_core::fabric::{Bus, CompileError, Execution, Graph, Plane, Producer, Tap};
 use multiview_core::presentation::PresentationWindow;
-use multiview_core::time::Rational;
+use multiview_core::time::{MediaTime, Rational};
 use multiview_engine::{AuxTick, OutputClock};
 use multiview_framestore::{SwapCell, TileStore};
 
@@ -731,7 +731,7 @@ impl MePublishGate {
                 .continue_publish
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(3))
+                .recv_timeout(std::time::Duration::from_secs(3))
                 .is_ok()
     }
 
@@ -741,7 +741,7 @@ impl MePublishGate {
                 .continue_after
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(3))
+                .recv_timeout(std::time::Duration::from_secs(3))
                 .is_ok()
     }
 }
@@ -769,7 +769,7 @@ impl MePublishGate {
         self.before_ack
             .lock()
             .unwrap()
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(std::time::Duration::from_secs(3))
             .is_ok()
     }
 
@@ -781,7 +781,7 @@ impl MePublishGate {
         self.after_ack
             .lock()
             .unwrap()
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(std::time::Duration::from_secs(3))
             .is_ok()
     }
 
@@ -2317,7 +2317,6 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use multiview_compositor::pipeline::CanvasColor;
-    use multiview_core::time::MediaTime;
     use multiview_engine::aux_tick_channel;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -2581,7 +2580,7 @@ mod tests {
         };
         let black = gradient(1920, 1080, canvas().color);
         let white = Nv12Image::solid(1920, 1080, 235, 128, 128, canvas().color).unwrap();
-        cam.publish(Arc::clone(&black), clock.pts_at(0));
+        cam.publish(black.clone(), clock.pts_at(0));
         let initial = gradient(1920, 1080, canvas().color);
         store.publish(initial, clock.pts_at(0));
         tx.offer(layout_tick(0));
@@ -2705,8 +2704,8 @@ mod tests {
                 let clock = OutputClock::new(cadence).unwrap();
                 let previous = gradient(1920, 1080, canvas().color);
                 let next = Nv12Image::solid(1920, 1080, 235, 128, 128, canvas().color).unwrap();
-                store.publish(Arc::clone(&previous), clock.pts_at(0));
-                cam.publish(Arc::clone(&next), clock.pts_at(0));
+                store.publish(previous.clone(), clock.pts_at(0));
+                cam.publish(next.clone(), clock.pts_at(0));
                 tx.offer(AuxTick {
                     index: 0,
                     pts: clock.pts_at(0),
@@ -2792,6 +2791,7 @@ mod tests {
         preview: Option<Arc<SwapCell<Option<Arc<str>>>>>,
         set: &MeLayoutComposeSet,
     ) -> AuxInputs {
+        let cadence = Rational::new(30_000, 1001);
         AuxInputs {
             rx,
             dropped: Arc::default(),
@@ -5129,7 +5129,7 @@ codec = "h264"
 
     /// LEAD-NOTE (overlay builds): an M/E layout source carries the same
     /// overlay bake as a routed layout. With its layers on, the picture
-    /// published into its `layout:<id>` store at the next tick's exact PTS carries the
+    /// published into its `layout:<id>` store at `OutputClock::pts_at(T + 1)` carries the
     /// per-cell chrome (it differs from the clean compose); with every layer
     /// off the store gets exactly the clean compose, as before.
     #[cfg(feature = "overlay")]
