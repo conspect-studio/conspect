@@ -1382,9 +1382,9 @@ mod tests {
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
         let program_clock = OutputClock::new(cadence).unwrap();
         for index in 0..RUN {
-            let published = subscription.try_recv().unwrap();
-            assert_eq!(published.seq, index + 1);
-            assert_eq!(*published.event, (index, program_clock.pts_at(index), true));
+            let received = subscription.try_recv().unwrap();
+            assert_eq!(received.seq, index + 1);
+            assert_eq!(*received.event, (index, program_clock.pts_at(index), true));
         }
         assert!(subscription.is_empty());
     }
