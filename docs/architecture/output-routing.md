@@ -163,7 +163,8 @@ That reuse is what makes it decode-once-use-many: a routed feed never opens a de
 | Layout | An aux canvas of that layout's cells | `routing-aux` | one N-cell |
 
 **A routed layout is a second canvas of the same Program, on the Program's clock. It is not a
-second Program.** It composes tick T at `T.pts`, from the stores Program reads at tick T. It is
+second Program.** It composes tick T from the stores Program reads at tick T, then stamps its M/E
+source store at the exact PTS for T + 1 so Program's read at T remains the prior picture. It is
 encoded at the Program's cadence and stamped from the Program's tick counter. An ADR-0030 Program
 owns its own `OutputClock` and its own seed. Two routed outputs on two clocks could never cut
 frame-aligned between Program and a layout, and could not share one stamp sequence. The operator's
@@ -220,7 +221,8 @@ Program waited for the GPU was taken from the layouts. What follows from the cha
   in the layouts as in Program. Before, a layout could still get it while Program was composed.
 - The Preview selection for T is what the ticks before T committed. A take on T shows in a routed Preview
   from T + 1, always, and a take that T rolls back never shows.
-- An early read moves the prune mark of a store only to the picture of T, so Program still finds it.
+- Aux never reads its own future-stamped M/E publication to advance the store's prune watermark.
+  Program's read at T therefore retains the prior picture even when aux finishes first.
 - A stored layout that is an M/E source has to be stamped for T + 1. Otherwise a fast pass could finish
   before Program reads its store, and Program would show sometimes this and sometimes the last one.
 - Ticks that the clock catches up in a burst have no compose and are still not offered.
@@ -256,7 +258,7 @@ What aux work shares with Program, and the bound on each:
 
 | Shared resource | Bound |
 | --- | --- |
-| `TileStore` read path | Lock-free ring snapshot plus one relaxed `fetch_max` on the latch watermark (`crates/multiview-framestore/src/tile.rs:493-502`). The aux thread reads at the same `T.pts` Program read, so it selects the same frame. If Program has already advanced the watermark to T+1 and the producer pruned T's frame, the aux read falls back to the earliest retained frame (`crates/multiview-framestore/src/tile.rs:592-640`): one frame newer, never a wait and never a change to Program's selection (`fetch_max` to a lower seq is a no-op) |
+| `TileStore` read path | Lock-free ring snapshot plus one relaxed `fetch_max` on the latch watermark (`crates/multiview-framestore/src/tile.rs:493-502`). Aux reads source stores at `T.pts`, matching Program's tick; if Program has already advanced the watermark to T+1 and the producer pruned T's frame, the aux read falls back to the earliest retained frame (`crates/multiview-framestore/src/tile.rs:592-640`). M/E layout stores are published at T+1 and aux does not self-latch them, so Program's T read retains the prior picture regardless of aux completion order. |
 | CPU | One thread at `nice +10`. Slice 1: about 0 (identity) to 42 % of one core (1080p letterbox blit, §7) per active canvas. mda001 has 10 threads at about 20 % |
 | Memory bandwidth | A 1080p NV12 frame is 3.1 MB; one blit reads and writes about 6 MB per tick (190 MB/s at 30 fps) |
 | GPU queue | **None in slices 1-2.** First used in slice 3, under that slice's hard gate (§7) |
@@ -1182,11 +1184,12 @@ A `layout:<id>` or `bus:*` used **as a source** (§3) is at least one tick behin
 that feed's audio rides with it (for example a layout on Program via the M/E with
 `audio = source:x`), the audio is delayed by the **measured** picture age:
 
-- the age is `k = max(0, tick.pts − selected frame stamp)` in whole ticks, clamped at 0, because
+- the age is `k = max(0, tick.pts − selected frame stamp)` in whole ticks, clamped at 0. The source
+  frame stamp is the source-relative media timestamp retained with the selected picture, because
   `read_at`'s earliest-retained fallback can return a frame stamped after `now`
   (`crates/multiview-framestore/src/tile.rs:592-640`). The stamp is the layout
-  canvas's own publish stamp (`T.pts` of the tick it was composed for), which `source_times`
-  reports for the selected tile (`crates/multiview-engine/src/drive.rs:71-73`);
+  canvas's own publish stamp (`T+1` PTS for the frame composed at T), while `source_times` reports
+  the selected tile's source-relative stamp (`crates/multiview-engine/src/drive.rs:1810-1819`);
 - the delay is `total_at(T) − total_at(T−k)` samples, read from a bounded, preallocated ring sized
   for 4 ticks (a ceiling of 4 × 1602 = 6,408 samples per channel at 48 kHz, 30000/1001; the exact
   span varies between 6,406 and 6,407);

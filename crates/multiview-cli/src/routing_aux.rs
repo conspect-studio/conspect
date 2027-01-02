@@ -727,12 +727,22 @@ pub struct MePublishGate {
 impl MePublishGate {
     fn wait_before(&self) -> bool {
         self.before.send(()).is_ok()
-            && self.continue_publish.lock().unwrap().recv_timeout(Duration::from_secs(3)).is_ok()
+            && self
+                .continue_publish
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .is_ok()
     }
 
     fn wait_after(&self) -> bool {
         self.after.send(()).is_ok()
-            && self.continue_after.lock().unwrap().recv_timeout(Duration::from_secs(3)).is_ok()
+            && self
+                .continue_after
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .is_ok()
     }
 }
 
@@ -756,7 +766,11 @@ impl MePublishGate {
     }
 
     fn wait_publish_start(&self) -> bool {
-        self.before_ack.lock().unwrap().recv_timeout(Duration::from_secs(3)).is_ok()
+        self.before_ack
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3))
+            .is_ok()
     }
 
     fn release_publish(&self) {
@@ -764,7 +778,11 @@ impl MePublishGate {
     }
 
     fn wait_publish_done(&self) -> bool {
-        self.after_ack.lock().unwrap().recv_timeout(Duration::from_secs(3)).is_ok()
+        self.after_ack
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3))
+            .is_ok()
     }
 
     fn release_done(&self) {
@@ -1989,7 +2007,8 @@ impl AuxState {
             if let Some(gate) = &inputs.me_publish_gate {
                 assert!(gate.wait_before(), "test released pre-publish gate");
             }
-            entry.store
+            entry
+                .store
                 .publish_arc(picture, next_layout_pts(tick, &inputs.output_clock));
             #[cfg(test)]
             if let Some(gate) = &inputs.me_publish_gate {
@@ -2640,15 +2659,15 @@ mod tests {
             for aux_first in [false, true] {
                 let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
                 let lookup_store = Arc::clone(&cam);
-                let stores: StoreLookup = Arc::new(move |id: &str| {
-                    (id == "cam").then(|| Arc::clone(&lookup_store))
-                });
+                let stores: StoreLookup =
+                    Arc::new(move |id: &str| (id == "cam").then(|| Arc::clone(&lookup_store)));
                 let store = Arc::new(TileStore::<Nv12Image>::with_defaults("layout:wall"));
-                let set: MeLayoutComposeSet = Arc::new(SwapCell::from_pointee(vec![MeLayoutCompose {
-                    key: Arc::from("layout:wall"),
-                    body: wall_body(1, vec![cell(0., 0., 1., 1., "cam")]),
-                    store: Arc::clone(&store),
-                }]));
+                let set: MeLayoutComposeSet =
+                    Arc::new(SwapCell::from_pointee(vec![MeLayoutCompose {
+                        key: Arc::from("layout:wall"),
+                        body: wall_body(1, vec![cell(0., 0., 1., 1., "cam")]),
+                        store: Arc::clone(&store),
+                    }]));
                 let (tx, rx) = aux_tick_channel();
                 tx.me_layout_flag().store(true, Ordering::Release);
                 let gate = MePublishGate::new();
@@ -2688,21 +2707,33 @@ mod tests {
                 let next = Nv12Image::solid(1920, 1080, 235, 128, 128, canvas().color).unwrap();
                 store.publish(Arc::clone(&previous), clock.pts_at(0));
                 cam.publish(Arc::clone(&next), clock.pts_at(0));
-                tx.offer(AuxTick { index: 0, pts: clock.pts_at(0) });
+                tx.offer(AuxTick {
+                    index: 0,
+                    pts: clock.pts_at(0),
+                });
                 assert!(compose_seen_rx.recv_timeout(Duration::from_secs(3)).is_ok());
 
                 assert!(gate.wait_publish_start(), "aux reached publish boundary");
                 if aux_first {
                     gate.release_publish();
-                    assert!(gate.wait_publish_done(), "fast aux published before Program");
+                    assert!(
+                        gate.wait_publish_done(),
+                        "fast aux published before Program"
+                    );
                     let program_t = store.read_at(clock.pts_at(0));
-                    assert_eq!(program_t.frame().unwrap().y_plane()[0], previous.y_plane()[0]);
+                    assert_eq!(
+                        program_t.frame().unwrap().y_plane()[0],
+                        previous.y_plane()[0]
+                    );
                     gate.release_done();
                     let program_t1 = store.read_at(clock.pts_at(1));
                     assert_eq!(program_t1.frame().unwrap().y_plane()[0], 235);
                 } else {
                     let program_t = store.read_at(clock.pts_at(0));
-                    assert_eq!(program_t.frame().unwrap().y_plane()[0], previous.y_plane()[0]);
+                    assert_eq!(
+                        program_t.frame().unwrap().y_plane()[0],
+                        previous.y_plane()[0]
+                    );
                     gate.release_publish();
                     assert!(gate.wait_publish_done(), "late aux published after Program");
                     let program_t1 = store.read_at(clock.pts_at(1));
@@ -3582,7 +3613,11 @@ mod tests {
         assert_eq!(y[1079 * w + 1919], 16, "background luma bottom-right");
         let (cell_y, cell_x) = (100_usize, 100_usize);
         assert_ne!(y[cell_y * w + cell_x], 16, "the cam is drawn in its cell");
-        let composed = wall.read_at(OutputClock::new(Rational::new(30_000, 1001)).unwrap().pts_at(1));
+        let composed = wall.read_at(
+            OutputClock::new(Rational::new(30_000, 1001))
+                .unwrap()
+                .pts_at(1),
+        );
         assert_eq!(
             composed.frame().unwrap().y_plane(),
             y,
