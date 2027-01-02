@@ -1,6 +1,7 @@
 //! Which sources are being recorded (#95): starts and ends a
 //! [`Recorder`](crate::iso_recorder::Recorder) per source for the control API.
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -91,7 +92,7 @@ impl Recordings {
         let this = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("multiview-iso-start".to_owned())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 for source in armed {
                     if let Err(reason) = this.arm(&source) {
                         tracing::warn!(source = %source.id, %reason, "iso recording: armed in the configuration, but nothing is recorded");
@@ -133,7 +134,11 @@ impl Recordings {
         if !supported(&source.kind) {
             return Err("this kind of source cannot be recorded yet".to_owned());
         }
-        Recorder::start(&source.id, root, settings)
+        if settings.hevc {
+            Recorder::start_hevc(source, root, settings)
+        } else {
+            Recorder::start(&source.id, root, settings)
+        }
     }
 }
 
@@ -183,8 +188,13 @@ impl SourceRecorder for Recordings {
         }
         match started {
             Ok(recorder) => {
-                let lease = crate::source_demand::installed_control_demand()
-                    .and_then(|demand| demand.session_lease(&source.id, "recording"));
+                // HEVC owns its HLS connection. Do not wake an unused layout decoder.
+                let lease = if source.iso.as_ref().is_some_and(|iso| iso.hevc) {
+                    None
+                } else {
+                    crate::source_demand::installed_control_demand()
+                        .and_then(|demand| demand.session_lease(&source.id, "recording"))
+                };
                 entries.insert(
                     source.id.clone(),
                     Entry::Running {

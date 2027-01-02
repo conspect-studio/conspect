@@ -27,6 +27,7 @@
 //! ISO-639 language in the PMT. At most [`MAX_SRT_AUDIO`] audio streams; a larger
 //! set is left out of the ladder (HLS carries it), never truncated.
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -578,7 +579,9 @@ impl CliCastSrt {
         let this = Arc::clone(self);
         std::thread::Builder::new()
             .name("cast-srt-listener".to_owned())
-            .spawn(move || this.supervise())?;
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
+                this.supervise();
+            })?;
         Ok(())
     }
 
@@ -697,7 +700,7 @@ impl CliCastSrt {
         let writer_session = Arc::clone(&session);
         let spawned = std::thread::Builder::new()
             .name("cast-srt-writer".to_owned())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 // The slot is released on every exit, a panic included.
                 let _slot = SlotGuard(live);
                 let _close = SessionCloseGuard(Arc::clone(&writer_session));
@@ -757,7 +760,7 @@ impl CliCastSrt {
         let (thread_stop, thread_done) = (Arc::clone(&stop), Arc::clone(&done));
         std::thread::Builder::new()
             .name("cast-srt-feed".to_owned())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 worker.run(&thread_stop);
                 thread_done.store(true, Ordering::Release);
             })

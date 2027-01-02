@@ -14,6 +14,8 @@
     // the terminal surface, not engine or data-plane code.
 )]
 
+#[cfg(feature = "ffmpeg")]
+use multiview_clocksys::SpawnAs as _;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -270,7 +272,12 @@ fn main() -> ExitCode {
     // (mutating the environment is not thread-safe). The front door claims
     // them when `run` starts it; without activation this is a no-op.
     multiview_cli::frontdoor::set_inherited_sockets(multiview_frontdoor::ListenSockets::from_env());
+    multiview_clocksys::remember_service_nice();
     match tokio::runtime::Builder::new_multi_thread()
+        // A pool thread starts with the niceness of whoever needed it first (#1156).
+        .on_thread_start(|| {
+            let _ = multiview_clocksys::enter(multiview_clocksys::ThreadClass::Service);
+        })
         .enable_all()
         .build()
     {
@@ -1503,7 +1510,7 @@ async fn run_pipeline_until_ctrl_c(
     let decided_stop_flag = Arc::clone(&decided_stop);
     let decided = std::thread::Builder::new()
         .name("multiview-exit-durable".to_owned())
-        .spawn(move || {
+        .spawn_as(multiview_clocksys::ThreadClass::Service, move || {
             while multiview_cli::exit_watchdog::armed().is_none() {
                 if decided_stop_flag.load(std::sync::atomic::Ordering::Acquire) {
                     return;

@@ -23,6 +23,7 @@
 //! its cadence and the take keeps its schedule, because nothing on the clock
 //! depends on the player.
 
+use multiview_clocksys::SpawnAs as _;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -137,7 +138,7 @@ impl PlayerRollSender {
         let ids = Arc::clone(&sender.players);
         std::thread::Builder::new()
             .name("stinger-roll".into())
-            .spawn(move || loop {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || loop {
                 while let Some(index) = rx.try_recv() {
                     if let Some(id) = ids.get(index) {
                         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| roll(id)));

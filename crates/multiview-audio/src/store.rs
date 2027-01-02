@@ -1570,6 +1570,40 @@ impl AnchorMap {
             .map(|(a, _)| a)
     }
 
+    /// Resolve the block near playout, never the anchor: its output stamp is
+    /// absolute. Measure the anchor's position against the resolved block so
+    /// wrap reduction cannot move an old anchor past its successor.
+    fn candidates<'a>(
+        &'a self,
+        raw_ns: i64,
+        epoch: u64,
+        epochs: &'a EpochLog,
+        cursor: i64,
+    ) -> impl Iterator<Item = (&'a PtsAnchor, i128, i64)> {
+        let cursor_ns =
+            (i128::from(cursor) * 1_000_000_000).div_euclid(i128::from(self.rate.max(1)));
+        self.of_epoch(epoch, epochs).map(move |a| {
+            let at = a.output_ns_near(raw_ns, cursor_ns);
+            (
+                a,
+                i128::from(a.out0_ns) - at,
+                wide_output_ns_to_frame(at, self.rate),
+            )
+        })
+    }
+
+    fn select<'a>(
+        candidates: impl Iterator<Item = (&'a PtsAnchor, i128, i64)>,
+    ) -> Option<(&'a PtsAnchor, i128, i64)> {
+        candidates.min_by_key(|(a, delta, _)| {
+            if *delta <= 0 {
+                (false, -*delta, std::cmp::Reverse(a.generation))
+            } else {
+                (true, *delta, std::cmp::Reverse(a.generation))
+            }
+        })
+    }
+
     /// Fall back to playing `epoch` unlocked: raw `raw_ns` plays at `at_frame`.
     pub fn play_unlocked(&mut self, epoch: u64, raw_ns: i64, at_frame: i64) {
         let out0_ns = i128::from(at_frame) * 1_000_000_000 / i128::from(self.rate.max(1));
@@ -1600,31 +1634,18 @@ impl AnchorMap {
     /// on time when resolved near the cursor.
     #[must_use]
     pub fn map(&self, raw_ns: i64, epoch: u64, epochs: &EpochLog, cursor: i64) -> Mapped {
-        // A retained anchor can be older than half a wrap. Resolve its clock
-        // phase near playout, but still select only anchors in this raw epoch.
-        let cursor_ns =
-            (i128::from(cursor) * 1_000_000_000).div_euclid(i128::from(self.rate.max(1)));
-        let video_frame =
-            |a: &PtsAnchor| wide_output_ns_to_frame(a.output_ns_near(raw_ns, cursor_ns), self.rate);
-        let not_far_ahead =
-            |a: &PtsAnchor| video_frame(a).saturating_sub(cursor) <= self.far_frames;
-        let mine = || self.of_epoch(epoch, epochs).filter(|a| not_far_ahead(a));
-        let video = mine()
-            .filter(|a| a.raw_pts0_ns <= raw_ns)
-            .max_by_key(|a| (a.raw_pts0_ns, a.generation))
-            .or_else(|| mine().min_by_key(|a| (a.raw_pts0_ns, a.generation)));
-        if let Some(a) = video {
-            let at = video_frame(a);
+        let mine = || {
+            self.candidates(raw_ns, epoch, epochs, cursor)
+                .filter(|(_, _, at)| at.saturating_sub(cursor) <= self.far_frames)
+        };
+        if let Some((a, _, at)) = Self::select(mine()) {
             // A generation covers output only up to where the next one starts:
             // audio it maps past that point is media video skipped (a gap close
             // or a dropped frame) and must not overwrite what the next shows.
             let superseded = mine()
-                .filter(|n| n.raw_pts0_ns > raw_ns && n.generation > a.generation)
-                .min_by_key(|n| (n.raw_pts0_ns, n.generation))
-                .is_some_and(|n| {
-                    let cutoff = n.output_ns_near(n.raw_pts0_ns, cursor_ns);
-                    at >= wide_output_ns_to_frame(cutoff, self.rate)
-                });
+                .filter(|(n, delta, _)| *delta > 0 && n.generation > a.generation)
+                .min_by_key(|(n, delta, _)| (*delta, n.generation))
+                .is_some_and(|(n, _, _)| at >= output_ns_to_frame(n.out0_ns, self.rate));
             return if superseded {
                 Mapped::Skipped
             } else {
@@ -1646,14 +1667,7 @@ impl AnchorMap {
     /// the cursor advances; `None` means no anchor of this span exists.
     #[must_use]
     fn ahead_by(&self, raw_ns: i64, epoch: u64, epochs: &EpochLog, cursor: i64) -> Option<i64> {
-        let cursor_ns =
-            (i128::from(cursor) * 1_000_000_000).div_euclid(i128::from(self.rate.max(1)));
-        let mine = || self.of_epoch(epoch, epochs);
-        let a = mine()
-            .filter(|a| a.raw_pts0_ns <= raw_ns)
-            .max_by_key(|a| (a.raw_pts0_ns, a.generation))
-            .or_else(|| mine().min_by_key(|a| (a.raw_pts0_ns, a.generation)))?;
-        let at = wide_output_ns_to_frame(a.output_ns_near(raw_ns, cursor_ns), self.rate);
+        let (_, _, at) = Self::select(self.candidates(raw_ns, epoch, epochs, cursor))?;
         Some(at.saturating_sub(cursor))
     }
 
@@ -3720,6 +3734,67 @@ mod resync_tests {
         assert_eq!(placer.locked, Some(true));
         assert!(queue.is_empty());
         assert_eq!(store.read(4_800).interleaved(), block.interleaved());
+    }
+
+    #[test]
+    fn placer_uses_new_video_mapping_after_demux_changes_wrap_cycle() {
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::timeline(format, 20 * 48_000);
+        let mut queue = DecodedQueue::default();
+        let mut placer = Placer::new(48_000, 3 * RATE, ANCHOR_WAIT).require_video_anchor();
+        let now = std::time::Instant::now();
+        let raw = 9_538 * SEC;
+        let old = anchor(1, 0, raw + TS_WRAP_NS);
+        let new = anchor(2, 3 * SEC, raw + 5 * SEC);
+        // Video skips two seconds and returns on a lower demux wrap cycle.
+        // Audio continues to use the higher cycle, in the original audio span.
+        queue.push(
+            stamped(format, 0),
+            old.raw_pts0_ns,
+            48_000,
+            DECODED_QUEUE_CAP,
+        );
+        placer.step(&store, &mut queue, Some(old), 0, now);
+        let cursor = 3 * RATE;
+        store.seek_to(cursor);
+        let skipped = raw + TS_WRAP_NS + 4 * SEC;
+        let kept = raw + TS_WRAP_NS + 5 * SEC;
+        let block = stamped(format, 5 * SEC);
+        queue.push(stamped(format, 4 * SEC), skipped, 48_000, DECODED_QUEUE_CAP);
+        queue.push(block.clone(), kept, 48_000, DECODED_QUEUE_CAP);
+        placer.step(&store, &mut queue, Some(new), cursor, now);
+        assert_eq!(
+            placer.stats.skipped, 4_800,
+            "only the missing picture's audio is skipped"
+        );
+        assert_eq!(placer.stats.placed, 9_600);
+        assert_eq!(placer.stats.late, 0);
+        assert!(queue.is_empty());
+        assert_eq!(store.read(4_800).interleaved(), block.interleaved());
+    }
+
+    #[test]
+    fn old_anchor_does_not_reappear_after_a_full_wrap_without_remaps() {
+        let mut epochs = EpochLog::default();
+        let epoch = epochs.push(0, TS_WRAP_NS + 2 * SEC);
+        let mut map = AnchorMap::new(48_000, 30 * RATE);
+        map.observe(Some(anchor(1, 0, 0)));
+        map.settle(&mut epochs, 0);
+        map.observe(Some(anchor(2, 98 * SEC, 100 * SEC)));
+        map.settle(&mut epochs, 98 * RATE);
+
+        let cursor = output_ns_to_frame(TS_WRAP_NS - SEC, 48_000);
+        let raw = TS_WRAP_NS + SEC;
+        assert_eq!(map.map(raw, epoch, &epochs, cursor), Mapped::Video(cursor));
+        assert_eq!(map.ahead_by(raw, epoch, &epochs, cursor), Some(0));
+
+        let cursor = output_ns_to_frame(TS_WRAP_NS / 2 + 97 * SEC, 48_000);
+        let raw = TS_WRAP_NS / 2 + 101 * SEC;
+        assert_eq!(
+            map.map(raw, epoch, &epochs, cursor),
+            Mapped::Video(cursor + 2 * RATE)
+        );
+        assert_eq!(map.ahead_by(raw, epoch, &epochs, cursor), Some(2 * RATE));
     }
 
     #[test]

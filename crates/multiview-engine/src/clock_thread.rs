@@ -24,7 +24,7 @@
 //! wait is split into steps of at most [`STOP_POLL`] so a raised
 //! [`StopSignal`](crate::StopSignal) is observed promptly.
 //!
-//! The thread optionally lowers its niceness ([`CLOCK_NICE`]) where the process
+//! The thread optionally lowers its niceness to the clock class where the process
 //! is permitted to (`CAP_SYS_NICE`); it never requires it and logs the outcome.
 //! On Linux it also asks the fair scheduler for a short request size
 //! ([`CLOCK_SLICE`], no privilege needed): the measured cause of the wake
@@ -48,12 +48,6 @@ pub const STOP_POLL: Duration = Duration::from_millis(10);
 /// overshoot so the tick is not emitted a whole sleep quantum late.
 pub const SPIN_MARGIN: Duration = Duration::from_micros(500);
 
-/// The niceness the clock thread asks for (Linux, best effort). Only applied if
-/// the process may lower niceness; otherwise the thread runs at the default
-/// priority and says so in the log. Never `SCHED_FIFO`: a real-time policy can
-/// starve the host if a bug ever made the loop spin.
-pub const CLOCK_NICE: i32 = -10;
-
 /// The EEVDF request size the clock thread asks for (Linux 6.12+, no
 /// privilege). With the default ~3 ms request a clock thread waking on a core
 /// that a CPU-bound decoder or control-plane worker holds waits for that
@@ -66,6 +60,10 @@ pub const CLOCK_SLICE: Duration = Duration::from_micros(300);
 
 thread_local! {
     static ON_CLOCK_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This thread has its scheduling. It gets it at its first wait for a tick and not
+    /// at its start: a clock thread may first set a whole run up, and every thread it
+    /// started then would inherit the clock's niceness (#1156).
+    static TUNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether the calling thread is a dedicated output-clock thread started by
@@ -95,6 +93,7 @@ pub fn sleep_until(deadline_nanos: i64, source: &dyn TimeSource, stop: &StopSign
 /// [`STOP_POLL`] of either being raised, even on a time source that never
 /// reaches the deadline.
 pub fn sleep_until_or(deadline_nanos: i64, source: &dyn TimeSource, stopped: &dyn Fn() -> bool) {
+    tune_before_the_first_tick();
     let poll = i64::try_from(STOP_POLL.as_nanos()).unwrap_or(i64::MAX);
     loop {
         if stopped() {
@@ -107,6 +106,16 @@ pub fn sleep_until_or(deadline_nanos: i64, source: &dyn TimeSource, stopped: &dy
         if !platform_step(remaining, poll, deadline_nanos, source, stopped) {
             return;
         }
+    }
+}
+
+/// Give a clock thread its scheduling, once, when it first waits for a tick. Every way to
+/// wait for a tick calls this. Nothing happens on any other thread.
+pub(crate) fn tune_before_the_first_tick() {
+    if on_clock_thread() && !TUNED.with(|tuned| tuned.replace(true)) {
+        let scheduling = tune_current_thread();
+        let thread = std::thread::current();
+        tracing::info!(clock_thread = thread.name(), %scheduling, "output clock thread ticks");
     }
 }
 
@@ -299,8 +308,7 @@ where
         .name(thread_name)
         .spawn(move || {
             ON_CLOCK_THREAD.with(|on| on.set(true));
-            let scheduling = tune_current_thread();
-            tracing::info!(clock_thread = %label, %scheduling, "output clock thread started");
+            tracing::info!(clock_thread = %label, "output clock thread started");
             let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
                 .map_err(|payload| ClockThreadPanic(panic_message(payload.as_ref())));
@@ -357,8 +365,7 @@ where
                 .name(thread_name)
                 .spawn_scoped(scope, || {
                     ON_CLOCK_THREAD.with(|on| on.set(true));
-                    let scheduling = tune_current_thread();
-                    tracing::info!(clock_thread = %label, %scheduling, "output clock thread started");
+                    tracing::info!(clock_thread = %label, "output clock thread started");
                     let _runtime = runtime.enter();
                     block_on(future)
                 });
@@ -395,9 +402,11 @@ fn tune_current_thread() -> String {
     };
     // Linux niceness is per thread: PRIO_PROCESS with the thread id.
     let tid = rustix::thread::gettid();
-    let nice = match rustix::process::setpriority_process(Some(tid), CLOCK_NICE) {
-        Ok(()) => format!("nice {CLOCK_NICE}"),
-        Err(error) => format!("default priority (nice {CLOCK_NICE} not permitted: {error})"),
+    // Never use SCHED_FIFO: a spinning real-time thread could starve the host.
+    let requested_nice = multiview_clocksys::ThreadClass::Clock.nice();
+    let nice = match rustix::process::setpriority_process(Some(tid), requested_nice) {
+        Ok(()) => format!("nice {requested_nice}"),
+        Err(error) => format!("default priority (nice {requested_nice} not permitted: {error})"),
     };
     // After the niceness: `sched_setattr` keeps whatever nice value is current.
     let slice = multiview_clocksys::set_current_thread_slice(
@@ -481,6 +490,32 @@ mod tests {
             Some(before),
             "process unchanged"
         );
+    }
+
+    /// #1156: a clock thread first sets a run up. What it starts then must not get the
+    /// clock's niceness; the clock raises itself at its first wait. Without the right to
+    /// raise, its timer slack shows the same moment.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_clock_thread_is_tuned_at_its_first_wait_and_not_before() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let slack = || rustix::thread::current_timer_slack().unwrap();
+        let seen = spawn("clock-late", move || {
+            let before = slack();
+            let child = std::thread::spawn(multiview_clocksys::current_nice);
+            let child = child.join().unwrap();
+            let own = multiview_clocksys::current_nice();
+            let source = MonotonicTimeSource::new();
+            sleep_until(source.now_nanos() + 1_000, &source, &StopSignal::new());
+            (before, child == own, slack())
+        })
+        .unwrap();
+        let (before, inherited_plain, after) = rt.block_on(seen.join()).unwrap();
+        assert_ne!(before, 1, "tuned before it ticks");
+        assert!(inherited_plain);
+        assert_eq!(after, 1, "tuned once it ticks");
     }
 
     /// #311 reopen: a clock thread asks for the short EEVDF request size and

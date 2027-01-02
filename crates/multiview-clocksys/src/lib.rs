@@ -96,6 +96,130 @@ pub fn exit_now(code: i32) -> ! {
     std::process::exit(code)
 }
 
+/// What a thread is for, as a niceness (#1156).
+///
+/// A new thread starts with the niceness of the thread that starts it. So every thread
+/// enters its own class as the first thing it does ([`SpawnAs::spawn_as`]) and never
+/// relies on its parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadClass {
+    /// Program has to have it within this tick: the output clock and what it waits for.
+    Clock,
+    /// On air every tick, with a queue of a few ticks: overlays, Program's encoders.
+    OnAir,
+    /// Sources, their sound, players and sinks. They work ahead of the tick or behind a
+    /// queue, so a short wait for a CPU is not seen.
+    Media,
+    /// Nobody on air waits for it: previews, captions, fault watch.
+    Background,
+    /// The niceness the service was started with: the async runtime, journals, watchdogs.
+    Service,
+    /// Composes the routed layouts. Its value is a constant of its own.
+    Layout,
+}
+
+/// The niceness of the thread that composes the routed layouts.
+pub const LAYOUT_NICE: i32 = 10;
+
+static SERVICE_NICE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+
+/// Remember the niceness of the service. Call it in `main`, before any thread starts.
+pub fn remember_service_nice() {
+    let _ = SERVICE_NICE.set(current_nice());
+}
+
+impl ThreadClass {
+    /// Its niceness. This is the one place that says who comes first.
+    ///
+    /// Clock, on air, media and background are still equal: the value that nearly every
+    /// thread had by inheritance. New values are a change of their own, with measurements.
+    #[must_use]
+    pub fn nice(self) -> i32 {
+        match self {
+            Self::Clock | Self::OnAir | Self::Media | Self::Background => -10,
+            Self::Service => SERVICE_NICE.get().copied().unwrap_or(0),
+            Self::Layout => LAYOUT_NICE,
+        }
+    }
+}
+
+/// Start a thread that enters its class before it does anything else.
+pub trait SpawnAs {
+    /// As [`std::thread::Builder::spawn`], in `class`.
+    ///
+    /// # Errors
+    /// The thread could not be started. A refused class is not an error: the thread
+    /// then keeps the niceness of the thread that started it.
+    fn spawn_as<T, F>(
+        self,
+        class: ThreadClass,
+        body: F,
+    ) -> std::io::Result<std::thread::JoinHandle<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static;
+}
+
+impl SpawnAs for std::thread::Builder {
+    fn spawn_as<T, F>(
+        self,
+        class: ThreadClass,
+        body: F,
+    ) -> std::io::Result<std::thread::JoinHandle<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        self.spawn(move || {
+            let _ = enter(class);
+            body()
+        })
+    }
+}
+
+/// The niceness of the calling thread. 0 where a thread has none of its own.
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub const fn current_nice() -> i32 {
+    0
+}
+
+/// The niceness of the calling thread.
+#[cfg(target_os = "linux")]
+#[must_use]
+#[allow(unsafe_code)] // reason: one FFI call; see the SAFETY note.
+pub fn current_nice() -> i32 {
+    // SAFETY: `getpriority` takes two plain values and touches no caller memory. On
+    // Linux `who` 0 with PRIO_PROCESS names the calling thread. It cannot unwind.
+    unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }
+}
+
+/// Put the calling thread into `class`. Best effort: a raise needs `CAP_SYS_NICE`, and
+/// without it the thread keeps what it has.
+///
+/// # Errors
+/// The errno of the refusal.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)] // reason: one FFI call; see the SAFETY note.
+pub fn enter(class: ThreadClass) -> Result<(), i32> {
+    // SAFETY: as `current_nice`; it changes only the calling thread's niceness.
+    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, class.nice()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(last_errno())
+    }
+}
+
+/// No niceness per thread here: nothing to do.
+///
+/// # Errors
+/// Never.
+#[cfg(not(target_os = "linux"))]
+pub const fn enter(_class: ThreadClass) -> Result<(), i32> {
+    Ok(())
+}
+
 /// What [`set_current_thread_slice`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slice {
@@ -294,5 +418,38 @@ mod tests {
         } else {
             assert_eq!(outcome, Some(Raised::NotApplicable));
         }
+    }
+
+    /// #1156: a thread has its own class and not its parent's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_thread_enters_its_own_class_whatever_started_it() {
+        // Lowering needs no right, so this holds for every user.
+        let child = std::thread::Builder::new()
+            .spawn_as(ThreadClass::Layout, current_nice)
+            .unwrap();
+        assert_eq!(child.join().unwrap(), LAYOUT_NICE);
+        // Raising does. Where it is refused, the thread runs with what it has.
+        let raised = std::thread::Builder::new()
+            .spawn_as(ThreadClass::Clock, || {
+                (enter(ThreadClass::Clock), current_nice())
+            })
+            .unwrap();
+        match raised.join().unwrap() {
+            (Ok(()), nice) => assert_eq!(nice, ThreadClass::Clock.nice()),
+            (Err(_), nice) => assert_eq!(nice, current_nice()),
+        }
+    }
+
+    #[test]
+    fn what_program_waits_for_comes_first() {
+        let order = [
+            ThreadClass::Clock,
+            ThreadClass::OnAir,
+            ThreadClass::Media,
+            ThreadClass::Background,
+        ]
+        .map(ThreadClass::nice);
+        assert!(order.windows(2).all(|w| w[0] <= w[1]), "{order:?}");
     }
 }

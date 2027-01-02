@@ -20,6 +20,7 @@
 //! This module is feature-independent so the decisions are tested with fake
 //! decoders in every build; the libav wiring lives in `pipeline`.
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -785,7 +786,7 @@ where
         let (tx, rx) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name(thread_name)
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 let _permit = held;
                 let _closed = tx.send(open());
             })

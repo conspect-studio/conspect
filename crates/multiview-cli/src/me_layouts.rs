@@ -39,6 +39,7 @@
 //! registered body composes on the aux thread whether or not a bus selects
 //! it, so all of them are sized.
 
+use multiview_clocksys::SpawnAs as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -165,7 +166,9 @@ impl Shared {
         let shared = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("me-layout-prime".to_owned())
-            .spawn(move || shared.run_promoter());
+            .spawn_as(multiview_clocksys::ThreadClass::Background, move || {
+                shared.run_promoter();
+            });
         if spawned.is_ok() {
             writer.promoter = true;
         } else {

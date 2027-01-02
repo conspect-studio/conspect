@@ -8,6 +8,7 @@
 //! follows the handle of whichever run is live and answers `Busy` between
 //! runs. Nothing here blocks: `try_take` is a bounded `try_send`.
 
+use multiview_clocksys::SpawnAs as _;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -320,7 +321,9 @@ impl OutputRoutingAdapter {
         let tx = self.outcome_tx.clone();
         let spawned = std::thread::Builder::new()
             .name("route-outcome-map".to_owned())
-            .spawn(move || pump(&rx, &ids, &tx));
+            .spawn_as(multiview_clocksys::ThreadClass::Background, move || {
+                pump(&rx, &ids, &tx);
+            });
         if let Err(error) = spawned {
             tracing::warn!(%error, "output routing: outcome pump did not start");
         }

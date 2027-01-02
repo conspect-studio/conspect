@@ -21,6 +21,7 @@
 //! injected [`TimeSource`] + [`Pacer`] so the same code runs deterministically
 //! in tests (manual time + cooperative pacer, no real sleeps) and in production
 //! (monotonic time + realtime pacer).
+use multiview_clocksys::SpawnAs as _;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -567,7 +568,7 @@ impl SoftwareEngine {
             #[cfg(feature = "ffmpeg")]
             let thread_id = id.clone();
             let builder = std::thread::Builder::new().name(format!("multiview-synth-{id}"));
-            match builder.spawn(move || {
+            match builder.spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                 let _exit = exit_guard;
                 #[cfg(feature = "ffmpeg")]
                 crate::synth::generator_loop_fenced(

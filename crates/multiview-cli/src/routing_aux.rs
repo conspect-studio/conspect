@@ -840,7 +840,8 @@ impl Drop for FailGuard {
 ))]
 fn lower_priority() {
     // On Linux the nice value is per thread; `who = 0` names the calling thread.
-    if let Err(error) = rustix::process::setpriority_process(None, 10) {
+    let requested_nice = multiview_clocksys::ThreadClass::Layout.nice();
+    if let Err(error) = rustix::process::setpriority_process(None, requested_nice) {
         tracing::warn!(%error, "routing-aux: could not lower thread priority");
     }
 }

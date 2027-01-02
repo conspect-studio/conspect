@@ -44,6 +44,7 @@
 //! any libav call still blocked (accept, connect, write) through the interrupt
 //! callback.
 
+use multiview_clocksys::SpawnAs as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -257,7 +258,7 @@ impl PacketMuxSink {
             let url = url.to_owned();
             std::thread::Builder::new()
                 .name("multiview-push-link".to_owned())
-                .spawn(move || {
+                .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
                     #[cfg(feature = "srt-libsrt")]
                     if listener {
                         listener_main(&shared, &url, muxer_name, &spec);
@@ -567,7 +568,9 @@ fn start_session(
     let writer_peer = peer.map(ToOwned::to_owned);
     let spawned = std::thread::Builder::new()
         .name("multiview-push-writer".to_owned())
-        .spawn(move || writer_main(muxer, &rx, &spec, &link, writer_peer.as_deref()));
+        .spawn_as(multiview_clocksys::ThreadClass::Media, move || {
+            writer_main(muxer, &rx, &spec, &link, writer_peer.as_deref());
+        });
     match spawned {
         Ok(handle) => {
             shared.clients().push(Client {

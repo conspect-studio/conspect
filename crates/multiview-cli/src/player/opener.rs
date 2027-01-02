@@ -54,6 +54,7 @@
 //! thread. Lazy creation can return when a non-ingest control-path bootstrap
 //! exists; it cannot be moved into the ingest drain without risking cadence.
 
+use multiview_clocksys::SpawnAs as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -394,9 +395,12 @@ impl PlayerOpener {
         let status = Arc::clone(&self.status);
         let config = self.config;
         let name = format!("multiview-player-open-{}", self.id);
-        let join = thread::Builder::new()
-            .name(name)
-            .spawn(move || open_loop(&coordinator, &stop, &status, config))?;
+        let join = thread::Builder::new().name(name).spawn_as(
+            multiview_clocksys::ThreadClass::Media,
+            move || {
+                open_loop(&coordinator, &stop, &status, config);
+            },
+        )?;
         // Publish the handle before the ingest producer can receive any load.
         if self.thread.set(join.thread().clone()).is_err() {
             // A second publish is impossible while `join` is locked and the

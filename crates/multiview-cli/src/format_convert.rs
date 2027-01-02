@@ -26,6 +26,7 @@
 //! Colour samples are copied, never converted: the result carries the
 //! source's tag (the canvas tag).
 
+use multiview_clocksys::SpawnAs as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -242,7 +243,7 @@ impl ConvertStage {
         let thread_slot = Arc::clone(&slot);
         let join = std::thread::Builder::new()
             .name("format-convert".to_owned())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Background, move || {
                 let _raise = RaiseOnExit(Arc::clone(&thread_slot));
                 let mut convert = FormatConvert::new(format);
                 while let Ok((tick, canvas)) = rx.recv() {

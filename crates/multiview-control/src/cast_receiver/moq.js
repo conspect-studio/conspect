@@ -31,7 +31,8 @@
   var TARGET_S = 0.4;
   var CATCH_UP_S = 0.8;
   var APPEND_DEADLINE_MS = 2000;
-  var OPEN_DEADLINE_MS = 1500;
+  // Allow a cold QUIC connection and in-band MoQ SETUP to finish before giving up.
+  var OPEN_DEADLINE_MS = 5000;
   var GROUP_DEADLINE_MS = 3000;
   var HOUSEKEEP_MS = 250;
   var RING = 512;

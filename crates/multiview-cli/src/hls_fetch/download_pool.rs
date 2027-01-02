@@ -1,5 +1,6 @@
 //! Reusable segment execution, independent of the output clock and range workers.
 use super::{DownloadSlot, FetchStats, PROCESS_DOWNLOADS};
+use multiview_clocksys::SpawnAs as _;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
@@ -89,7 +90,7 @@ impl Pool {
             let pool = Arc::clone(self);
             if std::thread::Builder::new()
                 .name("multiview-hls-seg".into())
-                .spawn(move || pool.run())
+                .spawn_as(multiview_clocksys::ThreadClass::Media, move || pool.run())
                 .is_ok()
             {
                 state.workers += 1;

@@ -1,6 +1,7 @@
 //! Opt-in, measured optional preview startup and isolated A/V assembly.
 use crate::binding_delivery::WindowDelivery;
 use crate::{pipeline::PipelineError, rendition_workers::DispatchEvent};
+use multiview_clocksys::SpawnAs as _;
 use multiview_config::preview_ladder::{
     PreviewKey, PreviewRequest, ProductionReservation, ResourceCost,
 };
@@ -146,7 +147,7 @@ pub(crate) fn bounded_reap(permit: Arc<RuntimePermit>, reap: impl FnOnce() + Sen
     bounded_reap_with(permit, reap, |task| {
         std::thread::Builder::new()
             .name("optional-worker-reaper".into())
-            .spawn(task)
+            .spawn_as(multiview_clocksys::ThreadClass::Background, task)
             .map(|_| ())
     });
 }
@@ -208,7 +209,7 @@ impl PreviewIngress {
         let active = alive.clone();
         std::thread::Builder::new()
             .name("optional-startup".into())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Background, move || {
                 let mut vertical = None;
                 let mut request = Some(request);
                 while active.load(Ordering::Acquire) {
@@ -459,7 +460,7 @@ impl PreviewVertical {
         let thread_alive = alive.clone();
         std::thread::Builder::new()
             .name("optional-av-dispatch".into())
-            .spawn(move || {
+            .spawn_as(multiview_clocksys::ThreadClass::Background, move || {
                 let mut delivery = PreviewDelivery {
                     producers,
                     registration,

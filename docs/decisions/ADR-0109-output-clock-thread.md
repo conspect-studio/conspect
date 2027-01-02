@@ -618,3 +618,50 @@ The limits themselves are unchanged. A longer wait would show some of the late p
 but the routed layouts get their tick after the Program compose, so it would take that time
 from them. It is a step of its own. The lateness histogram keeps its meaning then: a tick
 that is handed on after 17 to 25 ms is late, over half a tick, but it is not lost.
+
+### 12. Every thread has a class of its own (#1156)
+
+**Measured.** On a production host nearly every engine thread ran at the clock's niceness of
+-10, although the service was started at -5: sources, their sound, previews, captions. So
+the clock had no weight over any of them.
+
+**Cause.** A Linux thread starts with the niceness of the thread that starts it. The thread
+of a program raised itself at its start and then set the whole run up.
+
+**Changed.**
+
+- A clock thread gets its scheduling at its first wait for a tick, after the set-up.
+- Every named thread of the engine enters a class as the first thing it does
+  (`multiview_clocksys::SpawnAs::spawn_as`). Threads of the async runtime's pool do too.
+
+| Class | Niceness | Threads |
+|---|---|---|
+| Clock | -10 | output clocks, `gpu-compose`, its CPU fallback |
+| OnAir | -10 | overlay bake and its pool, video and audio encoders, routed audio |
+| Media | -10 | sources, their sound, players, sinks, pushes |
+| Background | -10 | captions, preview conversion, fault watch |
+| Service | as the service was started | the async runtime, journals, exit watchdogs |
+| Layout | 10, a constant (`LAYOUT_NICE`) | the thread that composes routed layouts |
+
+**These are the values from before.** This step only says for each thread what it is for, in
+one table (`ThreadClass::nice`). The order between the classes comes with new values, as a
+change of its own and with measurements. One thing does change now: a thread of the async
+runtime's blocking pool no longer inherits -10 from whoever needed it first.
+
+A raise needs `CAP_SYS_NICE`; without it a thread keeps what it has.
+
+**Before `OnAir` gets a value above `Media`**, a video worker that encodes on the CPU has to
+be `Media`: such an encoder chooses its own number of threads, and they inherit from the
+thread that opens it. Only a hardware encoder does short, bounded work per tick. Until then
+all of them are `OnAir`, which makes no difference while the values are equal. A software
+encoder that is on air stays level with the decoders. That is a limit and is as before.
+
+**Limits.** Threads that a library starts inside one of these (FFmpeg, a GPU driver) still
+inherit. So do the worker pools of the compositor and short scopes: they work for the
+thread that starts them, which waits for them. The shared overlay pool is not one of these:
+it is `OnAir`, whichever thread starts it.
+`output_lanes.rs`, `output_routing.rs` and `routing_aux.rs` are being changed for #1156 and
+keep plain starts for now; the thread that composes layouts lowers itself.
+
+**Test.** `crates/multiview-cli/tests/thread_classes.rs` counts every start without a class in
+the production code of these crates and fails when a file has more or fewer than it lists.

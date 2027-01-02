@@ -12,6 +12,7 @@
 //! Snapshots are observational only, never authorization/automation eligibility.
 //! An already acquired Arc cannot be revoked: delayed consumers must revalidate
 //! source/epoch against a current registry snapshot before using it.
+use multiview_clocksys::SpawnAs as _;
 use multiview_core::source_event::{
     EventOrigin, ObservationOutcome, SourceEvent, SourceEventObservation, SourceEventTracker,
     TrackerDiagnostics, TrackerLimits,
@@ -466,7 +467,9 @@ impl SourceEventService {
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("source-events".into())
-            .spawn(move || run(&worker_shared, &rx, limits.tracker))?;
+            .spawn_as(multiview_clocksys::ThreadClass::Background, move || {
+                run(&worker_shared, &rx, limits.tracker);
+            })?;
         Ok(Self {
             controller: RegistrationController {
                 limits,

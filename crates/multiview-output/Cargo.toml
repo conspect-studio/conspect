@@ -12,6 +12,7 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+multiview-clocksys = { workspace = true }
 multiview-core = { workspace = true }
 # Pure-Rust by default: the HLS cast packager reads HEVC decoder configurations
 # through `codec_metadata` (#699). libav is linked only by the `ffmpeg` feature.
