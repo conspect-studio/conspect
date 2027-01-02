@@ -708,7 +708,7 @@ version = "0.20.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fb693542bcafa528e198be0ebd9d3632ca5b7c93dbe7237460e199910835997c"
 dependencies = [
- "smallvec 1.16.7",
+ "smallvec",
  "target-lexicon",
 ]
 
@@ -2123,7 +2123,7 @@ dependencies = [
  "glib",
  "libc",
  "pin-project-lite",
- "smallvec 1.16.7",
+ "smallvec",
 ]
 
 [[package]]
@@ -2168,7 +2168,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "memchr",
- "smallvec 1.16.7",
+ "smallvec",
 ]
 
 [[package]]
@@ -2289,7 +2289,7 @@ dependencies = [
  "option-operations",
  "pastey",
  "pin-project-lite",
- "smallvec 1.16.7",
+ "smallvec",
  "thiserror 2.0.28",
 ]
 
@@ -2568,7 +2568,7 @@ dependencies = [
  "bytemuck",
  "core_maths",
  "read-fonts",
- "smallvec 1.16.7",
+ "smallvec",
 ]
 
 [[package]]
@@ -2715,7 +2715,7 @@ dependencies = [
  "parking_lot",
  "rand 0.10.5",
  "resolv-conf",
- "smallvec 1.16.7",
+ "smallvec",
  "system-configuration",
  "thiserror 2.0.28",
  "tokio",
@@ -2864,7 +2864,7 @@ dependencies = [
  "httpdate",
  "itoa",
  "pin-project-lite",
- "smallvec 1.16.7",
+ "smallvec",
  "tokio",
  "want",
 ]
@@ -2973,7 +2973,7 @@ dependencies = [
  "icu_normalizer_data",
  "icu_properties",
  "icu_provider",
- "smallvec 1.16.7",
+ "smallvec",
  "zerovec",
 ]
 
@@ -3037,7 +3037,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec 1.16.7",
+ "smallvec",
  "utf8_iter",
 ]
 
@@ -3371,7 +3371,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3033155c4fffcd86959a9ebdfbcadbed7ec4bfcc2fb545469778f791adf704eb"
 dependencies = [
  "loom",
- "smallvec 1.16.7",
+ "smallvec",
 ]
 
 [[package]]
@@ -3381,7 +3381,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "18e98fd8a19fa1eea91cb422c970b27be82e941dfc51ecae704dd97bd315874d"
 dependencies = [
  "loom",
- "smallvec 1.16.7",
+ "smallvec",
 ]
 
 [[package]]
@@ -3737,7 +3737,7 @@ dependencies = [
  "equivalent",
  "parking_lot",
  "portable-atomic",
- "smallvec 1.16.7",
+ "smallvec",
  "tagptr",
  "uuid",
 ]
@@ -4264,7 +4264,7 @@ dependencies = [
  "proptest",
  "rcgen",
  "rustls",
- "smallvec 2.0.0",
+ "smallvec",
  "socket2 0.6.7",
  "tokio",
  "tokio-rustls",
@@ -5023,7 +5023,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall",
- "smallvec 1.16.7",
+ "smallvec",
  "windows-link 0.2.1",
 ]
 
@@ -5234,7 +5234,7 @@ dependencies = [
  "either",
  "ipnet",
  "num-traits",
- "smallvec 1.16.7",
+ "smallvec",
 ]
 
 [[package]]
@@ -6470,12 +6470,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "smallvec"
-version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
-
-[[package]]
 name = "smol_str"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6595,7 +6589,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "smallvec 1.16.7",
+ "smallvec",
  "thiserror 2.0.28",
  "tokio",
  "tokio-stream",
@@ -6691,7 +6685,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "smallvec 1.16.7",
+ "smallvec",
  "sqlx-core",
  "stringprep",
  "thiserror 2.0.28",
@@ -7345,7 +7339,7 @@ dependencies = [
  "once_cell",
  "regex-automata",
  "sharded-slab",
- "smallvec 1.16.7",
+ "smallvec",
  "thread_local",
  "tracing",
  "tracing-core",
@@ -7937,7 +7931,7 @@ dependencies = [
  "log",
  "profiling",
  "raw-window-handle",
- "smallvec 1.16.7",
+ "smallvec",
  "static_assertions",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -7971,7 +7965,7 @@ dependencies = [
  "raw-window-handle",
  "rustc-hash 1.1.0",
  "scopeguard",
- "smallvec 1.16.7",
+ "smallvec",
  "thiserror 2.0.28",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
@@ -8057,7 +8051,7 @@ dependencies = [
  "raw-window-metal",
  "renderdoc-sys",
  "scopeguard",
- "smallvec 1.16.7",
+ "smallvec",
  "static_assertions",
  "thiserror 2.0.28",
  "wasm-bindgen",
