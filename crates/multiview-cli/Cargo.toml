@@ -186,7 +186,7 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = [
 # The uplink passes its OWN rustls config with an explicit aws-lc-rs provider
 # (never the process default, which panics when ring and aws-lc-rs are both
 # linked), trusting the webpki roots.
-rustls = { version = "0.23", default-features = false, features = [
+rustls = { version = "=0.23.48", default-features = false, features = [
     "std",
     "aws_lc_rs",
     "tls12",
@@ -245,7 +245,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # `tls` feature; no new crate. Also used by `tests/tls_cli.rs` (rcgen: a
 # stored bundle and a trust anchor) and `tests/tls_door.rs` (the real door
 # with `[network.tls]`), which use the `aws-lc-rs` provider explicitly.
-rustls = { version = "0.23", default-features = false, features = [
+rustls = { version = "=0.23.48", default-features = false, features = [
     "std",
     "ring",
     "aws_lc_rs",
