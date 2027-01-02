@@ -179,14 +179,14 @@ sha2 = { version = "0.11", default-features = false }
 # to the backend's per-engine hub. Optional, pulled in only by `heartbeat` (the
 # device key it signs with lives there). tokio-tungstenite 0.29 is already in the
 # lock (via axum's `ws`); webpki roots are already allowlisted in deny.toml.
-tokio-tungstenite = { version = "0.29", default-features = false, features = [
+tokio-tungstenite = { version = "0.30", default-features = false, features = [
     "connect",
     "rustls-tls-webpki-roots",
 ], optional = true }
 # The uplink passes its OWN rustls config with an explicit aws-lc-rs provider
 # (never the process default, which panics when ring and aws-lc-rs are both
 # linked), trusting the webpki roots.
-rustls = { version = "0.23", default-features = false, features = [
+rustls = { version = "=0.23.48", default-features = false, features = [
     "std",
     "aws_lc_rs",
     "tls12",
@@ -245,7 +245,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # `tls` feature; no new crate. Also used by `tests/tls_cli.rs` (rcgen: a
 # stored bundle and a trust anchor) and `tests/tls_door.rs` (the real door
 # with `[network.tls]`), which use the `aws-lc-rs` provider explicitly.
-rustls = { version = "0.23", default-features = false, features = [
+rustls = { version = "=0.23.48", default-features = false, features = [
     "std",
     "ring",
     "aws_lc_rs",
