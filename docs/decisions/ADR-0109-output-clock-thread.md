@@ -410,6 +410,21 @@ last-good repeat.
   asserts every tick emitted with contiguous indices and increasing PTS, misses
   counted and repeated, CPU fallback during the hang, and fresh GPU frames after
   recovery — counts and design bounds only.
+* **Issue #1156 layout boundary.** The aux worker may finish before or after
+  Program's store read. Every M/E layout frame is published at
+  `OutputClock::pts_at(tick.index + 1)`, not at the input tick PTS. The store
+  therefore yields the prior picture at tick T and the new picture at T+1. Before
+  publishing, the M/E writer advances a separate retention watermark only through
+  the newest existing frame at-or-before T. This bounds unselected stores that
+  have no Program reader without latching the future-stamped T+1 frame. At most
+  the Program-visible prior frame and new publication remain in the M/E store;
+  the four-buffer canvas pool retains room to compose the next frame. Program
+  reads remain wait-free and preserve their normal watermark semantics.
+  `routing_aux` tests deterministically gate actual M/E publication and sample
+  Program before and after it at 30000/1001 and 25/1; bounded waits are only
+  deadlock guards. `gpu_readback_chaos` retains simulated GPU deadline
+  and recovery coverage; real-output continuity and the one-hour on-air soak
+  remain release gates, not claims of this test.
 
 ### 10. GPU failure off the clock thread (#415)
 

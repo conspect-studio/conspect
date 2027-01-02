@@ -74,9 +74,9 @@ What is true on main f5f2230e (the full table with citations is in §1 of the no
 
 2. **Aux canvases of the one Program, on the Program's clock.** A routed layout, single source or
    Preview is produced by a `CompositorDrive` over the **same** `TileStore` map Program samples
-   (decode once, use many). Its tick T is composed at `T.pts` on one off-clock `routing-aux` OS
+   (decode once, use many). Its sources are sampled at `T.pts` on one off-clock `routing-aux` OS; M/E layout pictures publish at the exact `T+1` PTS to preserve Program's one-tick delay.
    thread. The Program clock's only new work is one `try_send(Tick)` (capacity 4, drop on full) in
-   `after_compose`.
+   `before_compose` (`after_compose` until #1156, which cost a layout every picture Program missed).
    - A routed layout is a second canvas of the same Program, not a second ADR-0030 Program: the cut,
      the stamps and the cadence are all the Program's.
    - A single source is a **one-cell canvas** (`fit = contain`), not a tile pass-through. Scaling,

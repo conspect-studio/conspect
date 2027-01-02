@@ -416,3 +416,28 @@ fn equal_timestamp_publish_stays_forward_and_still_prunes() {
         "the newer frame at the shared instant wins"
     );
 }
+
+/// #1156: the routed layouts read a store at tick N before Program does. That moves the
+/// prune mark, and the source publishes on in between. Program still gets the picture of
+/// N, and when it misses N and reads N + 1 next, the picture of N + 1.
+#[test]
+fn an_early_reader_never_takes_a_picture_from_a_later_one() {
+    let at = |tick: i64| MediaTime::from_nanos(tick * 33_366_667);
+    for ahead in [1, 3, 40] {
+        let store: TileStore<i64> = TileStore::with_defaults("cam");
+        for tick in 0..ahead {
+            store.publish(tick, at(tick));
+        }
+        for tick in 0..200 {
+            let early = store.read_at(at(tick)).frame().map(|f| **f);
+            assert_eq!(early, Some(tick), "early, {ahead} ahead");
+            // Ticks that Program misses, now and then two together.
+            store.publish(tick + ahead, at(tick + ahead));
+            if tick % 7 == 0 || tick % 7 == 1 {
+                continue;
+            }
+            let program = store.read_at(at(tick)).frame().map(|f| **f);
+            assert_eq!(program, Some(tick), "Program, {ahead} ahead");
+        }
+    }
+}

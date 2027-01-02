@@ -578,3 +578,53 @@ fn a_failed_compose_republishes_the_rolled_back_bus_sizing() {
     );
     assert_eq!(preview.load().as_deref(), Some("b"));
 }
+
+/// #1156: the routed layouts are composed while Program is. The Preview they read for a
+/// tick is the committed one: never a take that this tick may still roll back, and a take
+/// on tick N shows from N + 1, always.
+#[test]
+fn the_aux_thread_reads_only_a_committed_preview() {
+    use multiview_engine::runtime::FrameControl;
+    let SizingRig {
+        mut drive,
+        handle,
+        mut hook,
+        ..
+    } = sizing_rig();
+    let selection: Arc<multiview_framestore::SwapCell<Option<Arc<str>>>> =
+        Arc::new(multiview_framestore::SwapCell::new(None));
+    hook.preview_selection = Some(Arc::clone(&selection));
+    let read = || selection.load().as_deref().map(str::to_owned);
+    let tick = |index| multiview_engine::clock::Tick {
+        index,
+        pts: multiview_core::time::MediaTime::ZERO,
+    };
+    let cut = |id: &str| {
+        handle
+            .try_send(SwitcherCommand {
+                operation_id: id.into(),
+                scene_version: 1,
+                verb: SwitcherVerb::Cut,
+                expect: None,
+            })
+            .unwrap();
+    };
+    hook.before_compose(&mut drive, tick(0));
+    assert_eq!(read().as_deref(), Some("b"), "there from the first tick");
+    hook.after_compose(&drive.compose(tick(0)).unwrap());
+
+    cut("missed");
+    hook.before_compose(&mut drive, tick(1));
+    assert_eq!(read().as_deref(), Some("b"), "staged, not committed");
+    hook.on_compose_failed(&mut drive, tick(1), "readback deadline");
+    hook.before_compose(&mut drive, tick(2));
+    assert_eq!(read().as_deref(), Some("b"), "rolled back: never shown");
+    hook.after_compose(&drive.compose(tick(2)).unwrap());
+
+    cut("made");
+    hook.before_compose(&mut drive, tick(3));
+    hook.after_compose(&drive.compose(tick(3)).unwrap());
+    assert_eq!(read().as_deref(), Some("b"), "not on the tick of the take");
+    hook.before_compose(&mut drive, tick(4));
+    assert_eq!(read().as_deref(), Some("a"), "always on the one after it");
+}

@@ -543,6 +543,30 @@ impl<T> TileStore<T> {
         Some((selected, state))
     }
 
+    /// Advance retention through an emitted output instant without returning or
+    /// latching a picture. Unlike [`read_at`](TileStore::read_at), this never
+    /// falls back to a future-stamped earliest entry: if no frame exists at or
+    /// before `emitted`, the watermark is unchanged.
+    ///
+    /// Intended for a single writer that owns a bounded output history but may
+    /// have no compositor reader (for example an M/E source not selected by
+    /// Program). Calling this before publishing the T+1 picture at tick T lets
+    /// the next publication prune frames older than the existing picture
+    /// Program could select at T; it does not make that new T+1 publication
+    /// visible at T. It is monotonic and lock-free, and performs only one
+    /// bounded ring snapshot/search.
+    pub fn prune_through(&self, emitted: MediaTime) -> bool {
+        let ring = self.ring.load();
+        let Some(selected) = ring.iter().rev().find(|entry| {
+            entry.timeline == self.timeline.load(Ordering::Acquire) && entry.at <= emitted
+        }) else {
+            return false;
+        };
+        self.latch_watermark_seq
+            .fetch_max(selected.seq, Ordering::Relaxed);
+        true
+    }
+
     /// The tile's [`SourceState`] for the frame the output clock is **latched
     /// onto** at output media time `now` (streaming-gotchas §1).
     ///
@@ -800,6 +824,67 @@ impl<T> TileStore<T> {
 mod publication_tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn prune_through_never_latches_future_fallback_and_handles_equal_or_older_cutoff() {
+        let store = TileStore::with_defaults("layout:test");
+        let t0 = MediaTime::from_nanos(0);
+        let t1 = MediaTime::from_nanos(40);
+        let t2 = MediaTime::from_nanos(80);
+        store.publish(10, t1);
+        assert!(!store.prune_through(t0), "future-only ring must not latch");
+        assert_eq!(
+            store.latch_watermark_seq.load(Ordering::Relaxed),
+            NO_LATCH_SEQ
+        );
+        store.publish(11, t1); // Equal stamps select the newest publication.
+        assert!(store.prune_through(t1));
+        let watermark = store.latch_watermark_seq.load(Ordering::Relaxed);
+        assert_eq!(watermark, 2);
+        assert!(!store.prune_through(t0)); // No eligible stamp; cutoff cannot regress.
+        assert_eq!(store.latch_watermark_seq.load(Ordering::Relaxed), watermark);
+        store.publish(12, t2);
+        assert_eq!(store.retained_frames(), 2);
+    }
+
+    #[test]
+    fn prune_through_ignores_old_timeline_and_tracks_backwards_reanchor() {
+        let store = TileStore::with_defaults("layout:reanchor");
+        let t0 = MediaTime::from_nanos(0);
+        let t1 = MediaTime::from_nanos(40);
+        let t2 = MediaTime::from_nanos(80);
+        store.publish(1, t0);
+        store.publish(2, t1);
+        store.begin_timeline();
+
+        // A cutoff matching only old-timeline entries must not advance the
+        // writer watermark before the new timeline has published anything.
+        assert!(!store.prune_through(t2));
+        assert_eq!(
+            store.latch_watermark_seq.load(Ordering::Relaxed),
+            NO_LATCH_SEQ
+        );
+        // begin_timeline fences selection but leaves the old snapshot alive;
+        // the first backwards-stamped publication physically reanchors it.
+        assert_eq!(store.retained_frames(), 2);
+
+        store.publish(3, t0);
+        store.publish(4, t1);
+        assert!(store.prune_through(t0));
+        assert_eq!(store.latch_watermark_seq.load(Ordering::Relaxed), 3);
+        assert_eq!(store.retained_frames(), 2);
+        assert!(store.prune_through(t1));
+        assert_eq!(store.latch_watermark_seq.load(Ordering::Relaxed), 4);
+        assert_eq!(store.retained_frames(), 2);
+
+        // A backwards stamp starts another timeline; old high-time frames are
+        // discarded, and the current-timeline frame is the only eligible one.
+        store.publish(5, t0);
+        assert_eq!(store.retained_frames(), 1);
+        assert!(store.prune_through(t0));
+        assert_eq!(store.latch_watermark_seq.load(Ordering::Relaxed), 5);
+        assert_eq!(store.read_at(t0).frame().map(|frame| **frame), Some(5));
+    }
 
     #[test]
     fn retained_history_matches_clone_then_prune_across_reconnects() {

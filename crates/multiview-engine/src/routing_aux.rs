@@ -1,6 +1,6 @@
 //! Output routing (ADR-0108 slice 1): the output clock's only new duty.
 //!
-//! The clock hands each FRESH composed tick to the off-clock `routing-aux`
+//! The clock hands each tick it is about to compose to the off-clock `routing-aux`
 //! thread through one non-blocking `try_send` into a capacity-4 channel, and
 //! only while some routed feed is active ([`AuxTickSender::active_flag`]) or a
 //! stored layout is registered as an M/E source ([`AuxTickSender::me_layout_flag`]).
@@ -22,7 +22,7 @@ use crate::runtime::FrameControl;
 /// Capacity of the clock → aux tick channel (§2.2: 16-byte ticks, cap 4).
 pub const AUX_TICK_CAPACITY: usize = 4;
 
-/// One fresh output tick handed to the aux thread.
+/// One output tick handed to the aux thread, before Program is composed for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuxTick {
     /// The output tick index.
@@ -111,9 +111,13 @@ impl AuxTickSender {
     }
 }
 
-/// Wrap any [`FrameControl`] so a fresh composed tick is also offered to the
-/// aux thread. Pure delegation otherwise. A repeat tick never reaches
-/// `after_compose`, and that is correct: a repeat is not a new picture.
+/// Wrap any [`FrameControl`] so that every tick Program tries to compose is also
+/// offered to the aux thread. Pure delegation otherwise.
+///
+/// The offer comes before the compose (#1156): the routed layouts are made from the
+/// sources and not from Program, so a picture that Program misses must not cost them one
+/// too, nor may a slow Program compose take time from them. A tick of a catch-up burst
+/// has no compose and is not offered.
 pub struct WithAuxTick<C> {
     /// The wrapped control, called exactly as without the wrapper.
     pub inner: C,
@@ -123,15 +127,16 @@ pub struct WithAuxTick<C> {
 
 impl<C: FrameControl> FrameControl for WithAuxTick<C> {
     fn before_compose(&mut self, drive: &mut CompositorDrive<Nv12Image>, tick: Tick) {
+        // The inner control first: it publishes what the aux thread reads for this tick.
         self.inner.before_compose(drive, tick);
+        self.aux.offer(AuxTick {
+            index: tick.index,
+            pts: tick.pts,
+        });
     }
 
     fn after_compose(&mut self, frame: &CompositedFrame) {
         self.inner.after_compose(frame);
-        self.aux.offer(AuxTick {
-            index: frame.tick.index,
-            pts: frame.tick.pts,
-        });
     }
 
     fn on_repeat(&mut self, drive: &mut CompositorDrive<Nv12Image>, tick: Tick) {

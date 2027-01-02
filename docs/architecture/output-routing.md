@@ -163,7 +163,8 @@ That reuse is what makes it decode-once-use-many: a routed feed never opens a de
 | Layout | An aux canvas of that layout's cells | `routing-aux` | one N-cell |
 
 **A routed layout is a second canvas of the same Program, on the Program's clock. It is not a
-second Program.** It composes tick T at `T.pts`, from the stores Program reads at tick T. It is
+second Program.** It composes tick T from the stores Program reads at tick T, then stamps its M/E
+source store at the exact PTS for T + 1 so Program's read at T remains the prior picture. It is
 encoded at the Program's cadence and stamped from the Program's tick counter. An ADR-0030 Program
 owns its own `OutputClock` and its own seed. Two routed outputs on two clocks could never cut
 frame-aligned between Program and a layout, and could not share one stamp sequence. The operator's
@@ -192,8 +193,8 @@ use the real compositor.
    output clock │ compose T          │ publish canvas T into            │
    (tokio task) ▼                    │ TileStore "layout:<id>" (§3)     │
    ┌────────────────────────┐        │                    ┌─────────────┴──────────────┐
-   │ Program canvas T       │        │                    │ routing-aux OS thread      │
-   │ after_compose:         │─try_send(Tick T)──────────► │ for each ACTIVE aux canvas:│
+   │ before_compose:        │        │                    │ routing-aux OS thread      │
+   │   Tick T, then compose │─try_send(Tick T)──────────► │ for each ACTIVE aux canvas:│
    │   1 bounded try_send   │   (cap 4, drop on full)     │   compose(T)               │
    └──────────┬─────────────┘                             │ adopt takes at T (gate)    │
               │ hot queue (existing)                      │ publish to picture buses   │
@@ -207,10 +208,24 @@ use the real compositor.
 ```
 
 In slices 1-2, the clock's only new duty is one `try_send` of a `Tick` (16 bytes) into a capacity-4
-channel, in `after_compose`. Slices 3-4 add one more: the existing O(1) frame-boundary
+channel, in `before_compose`. Slices 3-4 add one more: the existing O(1) frame-boundary
 `insert_store`/`remove_store` (`crates/multiview-engine/src/drive.rs:431,454`) for a `layout:` or `bus:` store, once when such a
 store is activated or retired. That send never blocks. A full channel drops the tick and increments a counter
 (§4.4 handles the gap).
+
+**The tick goes out before Program is composed (#1156).** It went out after it until then, and only when
+Program had a new picture. So a picture that Program missed cost every routed layout one too, and the time
+Program waited for the GPU was taken from the layouts. What follows from the change:
+
+- Both read the sources at `T.pts`. A source picture that arrives after the tick is shown one tick later,
+  in the layouts as in Program. Before, a layout could still get it while Program was composed.
+- The Preview selection for T is what the ticks before T committed. A take on T shows in a routed Preview
+  from T + 1, always, and a take that T rolls back never shows.
+- Aux never reads its own future-stamped M/E publication to advance the store's prune watermark.
+  Program's read at T therefore retains the prior picture even when aux finishes first.
+- A stored layout that is an M/E source has to be stamped for T + 1. Otherwise a fast pass could finish
+  before Program reads its store, and Program would show sometimes this and sometimes the last one.
+- Ticks that the clock catches up in a burst have no compose and are still not offered.
 
 ### 2.3 How many canvases, and on which device
 
@@ -243,7 +258,7 @@ What aux work shares with Program, and the bound on each:
 
 | Shared resource | Bound |
 | --- | --- |
-| `TileStore` read path | Lock-free ring snapshot plus one relaxed `fetch_max` on the latch watermark (`crates/multiview-framestore/src/tile.rs:493-502`). The aux thread reads at the same `T.pts` Program read, so it selects the same frame. If Program has already advanced the watermark to T+1 and the producer pruned T's frame, the aux read falls back to the earliest retained frame (`crates/multiview-framestore/src/tile.rs:592-640`): one frame newer, never a wait and never a change to Program's selection (`fetch_max` to a lower seq is a no-op) |
+| `TileStore` read path | Lock-free ring snapshot plus one relaxed `fetch_max` on the latch watermark (`crates/multiview-framestore/src/tile.rs:493-502`). Aux reads source stores at `T.pts`, matching Program's tick; if Program has already advanced the watermark to T+1 and the producer pruned T's frame, the aux read falls back to the earliest retained frame (`crates/multiview-framestore/src/tile.rs:592-640`). M/E layout stores are published at T+1 and aux does not self-latch them, so Program's T read retains the prior picture regardless of aux completion order. |
 | CPU | One thread at `nice +10`. Slice 1: about 0 (identity) to 42 % of one core (1080p letterbox blit, §7) per active canvas. mda001 has 10 threads at about 20 % |
 | Memory bandwidth | A 1080p NV12 frame is 3.1 MB; one blit reads and writes about 6 MB per tick (190 MB/s at 30 fps) |
 | GPU queue | **None in slices 1-2.** First used in slice 3, under that slice's hard gate (§7) |
@@ -431,7 +446,7 @@ This matrix describes declared behavior, not a claim of marker-based end-to-end 
 ## 3. In, around, through: layouts and buses inside each other (#243)
 
 **Layout-as-a-source.** An active layout aux canvas publishes each composed frame `Arc` into a
-`TileStore` with the reserved id `layout:<id>`, stamped at `T.pts`. That store goes into the catalogue
+`TileStore` with the reserved id `layout:<id>`, stamped at the exact PTS for `T+1`. That store goes into the catalogue
 store map, so:
 
 - the M/E's PVW and PGM can select `layout:NewsOne` like any source (ADR-0104 admission:
@@ -439,9 +454,7 @@ store map, so:
 - the fresh-frame take gate works unchanged (`state_at(...).is_live()` on that store);
 - the AUTO dissolve works unchanged (it is a full-canvas tile, `crates/multiview-engine/src/drive.rs:252`).
 
-**Latency.** The layout composed for tick T is published, stamped `T.pts`, after tick T's Program
-compose. Program at tick T+1 latches it (nearest-not-after, `crates/multiview-framestore/src/tile.rs:592`). So in steady state a
-layout on Program is **one tick (33 ms) behind** its own sources.
+**Latency.** The layout composed from inputs at tick T is stamped for the exact PTS of tick T+1. Program at tick T therefore keeps the prior layout; Program at T+1 latches the new one (nearest-not-after, `crates/multiview-framestore/src/tile.rs:592`). This preserves the one-tick delay even when aux completes before Program reads its stores. The stamp comes from `OutputClock::pts_at(T+1)`, not a rounded period.
 
 Under load the aux thread can lag, and Program then latches an older layout frame. The **actual**
 age is known per tick: `CompositedFrame::source_times` gives the stamp of the selected picture
@@ -597,7 +610,7 @@ source (PR 4) and the UI (PR 5).
   that acknowledgement before it is enqueued, so the drain that sees the command has the store;
   otherwise 503 `engine-busy`, key released.
 - **Compose.** The routing-aux thread composes each registered layout after the routed feeds with
-  its own `LayoutCanvas` (rebuilt when the body `Arc` changes; each body has its own store) and `publish_arc(frame, T.pts)`
+  its own `LayoutCanvas` (rebuilt when the body `Arc` changes; each body has its own store) and `publish_arc(frame, OutputClock::pts_at(T + 1))`
   into the `layout:<id>` store. The clock offers ticks while a routed feed **or** an M/E layout is
   active (second gate flag, `AuxTickSender::me_layout_flag`, owned by the registry). The halved-
   cadence back-off applies unchanged. Latency is one tick, as above.
@@ -930,7 +943,7 @@ The spike ran in scratch and is deleted (§10). It used:
 
 - the real `EngineRuntime` with `RealtimePacer` at 30000/1001 for 900 ticks;
 - a Program one-cell 1280x720 canvas encoded with libx264;
-- an off-clock aux thread driven by one `try_send(Tick)` from `after_compose`;
+- an off-clock aux thread driven by one `try_send(Tick)` from `before_compose` (since #1156, §2.2);
 - from the **same** six `TileStore`s: a 6-cell layout canvas and a one-cell source canvas, each into
   its own libx264;
 - output B taking b, then dead (never publishes), then c, then the layout, then d, under a flood of
@@ -1171,11 +1184,12 @@ A `layout:<id>` or `bus:*` used **as a source** (§3) is at least one tick behin
 that feed's audio rides with it (for example a layout on Program via the M/E with
 `audio = source:x`), the audio is delayed by the **measured** picture age:
 
-- the age is `k = max(0, tick.pts − selected frame stamp)` in whole ticks, clamped at 0, because
+- the age is `k = max(0, tick.pts − selected frame stamp)` in whole ticks, clamped at 0. The source
+  frame stamp is the source-relative media timestamp retained with the selected picture, because
   `read_at`'s earliest-retained fallback can return a frame stamped after `now`
   (`crates/multiview-framestore/src/tile.rs:592-640`). The stamp is the layout
-  canvas's own publish stamp (`T.pts` of the tick it was composed for), which `source_times`
-  reports for the selected tile (`crates/multiview-engine/src/drive.rs:71-73`);
+  canvas's own publish stamp (`T+1` PTS for the frame composed at T), while `source_times` reports
+  the selected tile's source-relative stamp (`crates/multiview-engine/src/drive.rs:1810-1819`);
 - the delay is `total_at(T) − total_at(T−k)` samples, read from a bounded, preallocated ring sized
   for 4 ticks (a ceiling of 4 × 1602 = 6,408 samples per channel at 48 kHz, 30000/1001; the exact
   span varies between 6,406 and 6,407);
@@ -1610,9 +1624,9 @@ The plan shows the arithmetic. A refused take returns 409 `capacity` with
 
 **Never degrade Program.**
 
-- Program is composed on the clock task, before the aux thread is even woken (`after_compose`).
+- Program is composed on the clock thread and never waits for the aux thread. Since #1156 the aux thread is woken before that compose (`before_compose`).
 - The aux thread runs at lower OS priority.
-- On the GPU, aux work is submitted only after Program's tick has been submitted.
+- Aux work may finish before or after Program reads the M/E store. The M/E picture uses the exact T+1 PTS, so timing cannot change Program's T sample. GPU queue contention still requires the R3 chaos test and release gate.
 - If the aux thread falls behind, it composes the newest waiting tick and skips the older ones, and ticks
   are dropped at a full capacity-4 channel (both counted as `routing.dropped_ticks`). Aux picture buses
   hold last-good on their picture bus. While a layout reads its own history, the thread takes every tick
@@ -2103,7 +2117,7 @@ border, the clock, and optional safe-area markers.
 - **Network front door (ADR-0107).** No interaction: routing changes what an output carries, not
   how sockets are bound. WHEP and MoQ output viewers see the cut as in §4.2.
 - **Output clock on its own thread** (planned). The only clock-side code this design adds is one
-  `try_send` in `after_compose`. It moves with the clock unchanged. The aux thread is already an OS
+  `try_send` in `before_compose`. It moves with the clock unchanged. The aux thread is already an OS
   thread.
 - **Not resolved:**
   - Issue #795 marker-based validation is still required: compare tick, key, caption, meter and PCM impulse markers across Program, Clean, preview, NDI, display, routed and Cast outputs during take, bake stall and reconnect. Record content, per-tap A/V skew, duplicate subtitle burn, clock waits, and paired resource/continuity measurements against the same fixture and host. No such measurements are claimed by this matrix.

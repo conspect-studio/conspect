@@ -36,7 +36,8 @@ pub struct SwitcherFrameHook<C> {
     /// The drive store generation last synced into the driver (issue #464).
     stores_seen: Option<u64>,
     /// Wait-free PVW selection for the routed Preview feed (ADR-0108 §2.5):
-    /// written only when the PVW source changes, so it allocates only then.
+    /// written only when the PVW source changes, so it allocates only then. A take on
+    /// tick N shows here from N + 1, always: see `publish_committed_preview`.
     pub preview_selection: Option<Arc<SwapCell<Option<Arc<str>>>>>,
     last_preview: Option<Arc<str>>,
     /// Stored layouts registered as M/E sources (#307): adopted at the frame
@@ -248,8 +249,26 @@ impl<C> SwitcherFrameHook<C> {
     }
 }
 
+impl<C> SwitcherFrameHook<C> {
+    /// Publish the PVW source that the ticks before this one committed. Called before
+    /// this tick reads any command: what a tick stages can still be rolled back, and the
+    /// aux thread works on the tick at the same time as Program (#1156).
+    fn publish_committed_preview(&mut self) {
+        let Some(selection) = &self.preview_selection else {
+            return;
+        };
+        let (_, preview) = self.driver.resolved_selections();
+        if self.last_preview.as_deref() != Some(preview.as_str()) {
+            let id: Arc<str> = Arc::from(preview.as_str());
+            selection.store(Some(Arc::clone(&id)));
+            self.last_preview = Some(id);
+        }
+    }
+}
+
 impl<C: FnMut(&mut CompositorDrive<Nv12Image>)> FrameControl for SwitcherFrameHook<C> {
     fn before_compose(&mut self, drive: &mut CompositorDrive<Nv12Image>, tick: Tick) {
+        self.publish_committed_preview();
         self.fps_num = drive.layout().canvas.fps_num;
         self.fps_den = drive.layout().canvas.fps_den;
         (self.legacy)(drive);
@@ -375,14 +394,6 @@ impl<C: FnMut(&mut CompositorDrive<Nv12Image>)> FrameControl for SwitcherFrameHo
     }
 
     fn after_compose(&mut self, frame: &CompositedFrame) {
-        if let Some(selection) = &self.preview_selection {
-            let (_, preview) = self.driver.resolved_selections();
-            if self.last_preview.as_deref() != Some(preview.as_str()) {
-                let id: Arc<str> = Arc::from(preview.as_str());
-                selection.store(Some(Arc::clone(&id)));
-                self.last_preview = Some(id);
-            }
-        }
         // A cheap, wait-free source sample only (no lock, no allocation): the
         // selected PVW source's newest frame becomes the monitor picture. An
         // actual configured full-rate PVW output must instead own its own

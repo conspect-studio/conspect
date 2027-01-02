@@ -420,6 +420,8 @@ impl<F: FnMut(&mut CompositorDrive<Nv12Image>, Tick)> FrameControl for LegacyCon
 pub struct EngineRuntime<P> {
     clock: OutputClock,
     drive: CompositorDrive<Nv12Image>,
+    #[cfg(test)]
+    compose_override: Option<Box<TestCompose>>,
     time_source: Arc<dyn TimeSource>,
     pacer: P,
     /// The seed instant (on the time-source timeline) tick 0 is anchored to.
@@ -452,6 +454,9 @@ pub struct EngineRuntime<P> {
     every_tick: bool,
 }
 
+#[cfg(test)]
+type TestCompose = dyn FnMut(Tick) -> crate::Result<CompositedFrame> + Send;
+
 impl<P: Pacer> EngineRuntime<P> {
     /// Build a runtime. The `seed` is read from `time_source` at construction:
     /// tick `i` is due at `seed + pts_at(i)`.
@@ -482,6 +487,8 @@ impl<P: Pacer> EngineRuntime<P> {
         Self {
             clock,
             drive,
+            #[cfg(test)]
+            compose_override: None,
             time_source,
             pacer,
             seed_nanos,
@@ -1130,7 +1137,14 @@ impl<P: Pacer> EngineRuntime<P> {
 
             // 3. Sample + compose exactly one frame (lock-free, never blocks on
             //    an input; a GPU readback wait is bounded, issue #395).
-            let frame = match self.drive.compose(tick) {
+            #[cfg(not(test))]
+            let composed = self.drive.compose(tick);
+            #[cfg(test)]
+            let composed = match self.compose_override.as_mut() {
+                Some(compose) => compose(tick),
+                None => self.drive.compose(tick),
+            };
+            let frame = match composed {
                 Ok(frame) => frame,
                 Err(crate::Error::ComposeDeadline(reason)) => {
                     // The GPU missed this tick's readback deadline: never end
@@ -1283,5 +1297,95 @@ impl<P: Pacer> EngineRuntime<P> {
             floor_idx = floor_idx.saturating_sub(1);
         }
         floor_idx
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::clock::ManualTimeSource;
+    use crate::{aux_tick_channel, ClosureControl, WithAuxTick};
+    use multiview_compositor::blend::LinearRgba;
+    use multiview_compositor::pipeline::CanvasColor;
+    use multiview_core::layout::{Canvas, Layout};
+    use multiview_core::time::Rational;
+
+    /// #1156: even when Program misses a picture, aux gets that tick before
+    /// compose starts. Exercise both the first-tick stand-in and later repeats.
+    #[tokio::test]
+    async fn aux_gets_every_tick_before_program_misses_its_compose_deadline() {
+        const RUN: u64 = 45;
+        let cadence = Rational::FPS_29_97;
+        let color = CanvasColor::default();
+        let drive = CompositorDrive::new(
+            Arc::new(Layout {
+                name: "aux-deadline-test".to_owned(),
+                canvas: Canvas {
+                    width: 16,
+                    height: 16,
+                    fps_num: cadence.num,
+                    fps_den: cadence.den,
+                },
+                cells: Vec::new(),
+            }),
+            std::collections::HashMap::new(),
+            Nv12Image::solid(16, 16, 16, 128, 128, color.output_tag()).unwrap(),
+            color,
+            LinearRgba::TRANSPARENT,
+        )
+        .unwrap();
+        let time = Arc::new(ManualTimeSource::new());
+        let mut runtime = EngineRuntime::new(
+            OutputClock::new(cadence).unwrap(),
+            drive,
+            time.clone(),
+            CooperativePacer,
+        );
+        let (tx, rx) = aux_tick_channel();
+        tx.active_flag().store(true, Ordering::Release);
+        let (sent, dropped) = (tx.sent_counter(), tx.dropped_counter());
+        let aux_clock = OutputClock::new(cadence).unwrap();
+        let mut next = 0;
+        runtime.compose_override = Some(Box::new(move |tick| {
+            // No receiver thread or wait: the offer must already be queued
+            // when we enter the compose call, including on tick zero.
+            let aux = rx.try_recv().expect("aux offer must precede compose");
+            assert_eq!((aux.index, aux.pts), (next, aux_clock.pts_at(next)));
+            assert_eq!((tick.index, tick.pts), (aux.index, aux.pts));
+            next += 1;
+            time.set(aux_clock.deadline_nanos(next, 0));
+            Err(crate::Error::ComposeDeadline("scripted miss".to_owned()))
+        }));
+
+        let publisher = EnginePublisher::new(64);
+        let mut subscription = publisher.subscribe();
+        let outcome = runtime
+            .run_for_with_frame_control(
+                &publisher,
+                &StopSignal::new(),
+                RUN,
+                |frame| frame.tick.index,
+                |frame| Some((frame.tick.index, frame.tick.pts, frame.repeat)),
+                WithAuxTick {
+                    inner: ClosureControl(|_: &mut CompositorDrive<Nv12Image>| {}),
+                    aux: tx,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.stop, RunStop::Completed);
+        assert_eq!(outcome.ticks, RUN);
+        assert_eq!(runtime.compose_deadline_misses(), RUN);
+        assert_eq!(runtime.frames_repeated(), RUN);
+        assert_eq!(sent.load(Ordering::Relaxed), RUN);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        let program_clock = OutputClock::new(cadence).unwrap();
+        for index in 0..RUN {
+            let received = subscription.try_recv().unwrap();
+            assert_eq!(received.seq, index + 1);
+            assert_eq!(*received.event, (index, program_clock.pts_at(index), true));
+        }
+        assert!(subscription.is_empty());
     }
 }

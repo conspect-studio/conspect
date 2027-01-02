@@ -15,7 +15,7 @@
 //!      `fresh - 5 <= dropped <= fresh - 1`;
 //!    - inactive sender: zero sends and zero drops;
 //!    - the clock-side cost of the aux duty in the real run, measured per fresh
-//!      tick around `WithAuxTick::after_compose`: max below half a tick
+//!      tick around `WithAuxTick::before_compose`: max below half a tick
 //!      (16.7 ms at 30000/1001, the design's Program protection bound). A real
 //!      run has only ~90 samples, so its p99 is its max and measures runner
 //!      preemption, not the code; the code's own cost is part 3.
@@ -26,6 +26,9 @@
 //!    control advances the clock exactly one period per compose, as
 //!    `cadence_hold.rs` does), 300 ticks: a wedged and a panicked receiver each
 //!    give exactly 0 `frames_repeated`, every tick fresh and accounted for.
+//!
+//! The runtime unit test for #1156 separately scripts Program deadline misses
+//! and checks that each aux offer is already queued at compose entry.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -80,11 +83,11 @@ struct RunResult {
     ticks: u64,
     repeated: u64,
     contiguous: bool,
-    /// Wall time of each fresh tick's `after_compose` (the aux duty), sorted.
+    /// Wall time of each fresh tick's `before_compose` (the aux duty), sorted.
     offer_ns: Vec<u64>,
 }
 
-/// Times the wrapped control's `after_compose` per fresh tick.
+/// Times the wrapped control's `before_compose` per fresh tick.
 struct Timed<C> {
     inner: C,
     ns: Arc<Mutex<Vec<u64>>>,
@@ -92,14 +95,14 @@ struct Timed<C> {
 
 impl<C: FrameControl> FrameControl for Timed<C> {
     fn before_compose(&mut self, drive: &mut CompositorDrive<Nv12Image>, tick: Tick) {
-        self.inner.before_compose(drive, tick);
-    }
-    fn after_compose(&mut self, frame: &CompositedFrame) {
         let started = Instant::now();
-        self.inner.after_compose(frame);
+        self.inner.before_compose(drive, tick);
         let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         // Test bookkeeping only, outside the measured span.
         self.ns.lock().unwrap().push(ns);
+    }
+    fn after_compose(&mut self, frame: &CompositedFrame) {
+        self.inner.after_compose(frame);
     }
     fn on_repeat(&mut self, drive: &mut CompositorDrive<Nv12Image>, tick: Tick) {
         self.inner.on_repeat(drive, tick);
