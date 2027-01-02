@@ -2520,69 +2520,18 @@ mod tests {
         let lookup_store = Arc::clone(&cam);
         let stores: StoreLookup =
             Arc::new(move |id: &str| (id == "cam").then(|| Arc::clone(&lookup_store)));
-        let body = |revision: u64| {
-            Arc::new(crate::aux_layout::RoutedLayout {
-                cell_indices: std::collections::HashMap::new(),
-                feedback: None,
-                sampling: multiview_config::layout_doc::RoutedSampling::Reference,
-                id: "wall".to_owned(),
-                layout: multiview_core::layout::Layout {
-                    name: "wall".into(),
-                    canvas: multiview_core::layout::Canvas {
-                        width: 1920,
-                        height: 1080,
-                        fps_num: 30,
-                        fps_den: 1,
-                    },
-                    cells: vec![multiview_core::layout::Cell {
-                        x: 0.,
-                        y: 0.,
-                        w: 0.5,
-                        h: 0.5,
-                        source: Some("cam".into()),
-                        ..multiview_core::layout::Cell::default()
-                    }],
-                },
-                slates: vec![multiview_config::FailoverSlate::Black],
-                audio: multiview_config::LayoutAudio::default(),
-                overlays: multiview_config::LayoutOverlays::none(),
-                revision,
-            })
-        };
         let store = Arc::new(TileStore::<Nv12Image>::with_defaults("layout:wall"));
         let set: MeLayoutComposeSet = Arc::new(SwapCell::from_pointee(vec![MeLayoutCompose {
             key: Arc::from("layout:wall"),
-            body: body(1),
+            body: wall_body(1, vec![cell(0., 0., 0.5, 0.5, "cam")]),
             store: Arc::clone(&store),
         }]));
         let (tx, rx) = aux_tick_channel();
         // Only the M/E flag: no routed feed is active.
         tx.me_layout_flag().store(true, Ordering::Release);
         let cadence = Rational::new(30_000, 1001);
-        let mut handle = spawn_routing_aux(AuxInputs {
-            rx,
-            dropped: Arc::default(),
-            feeds: Arc::new(SwapCell::from_pointee(Vec::new())),
-            stores,
-            preview_selection: None,
-            canvas: canvas(),
-            layout_canvas: crate::aux_layout::LayoutCanvasSpec {
-                width: 1920,
-                height: 1080,
-                color: CanvasColor::default(),
-                background: [16, 128, 128],
-            },
-            program_lateness: None,
-            cadence,
-            output_clock: OutputClock::new(cadence).unwrap(),
-            tick_ns: 0,
-            me_layouts: Some(Arc::clone(&set)),
-            #[cfg(feature = "overlay")]
-            overlays: None,
-            #[cfg(test)]
-            me_publish_gate: None,
-        })
-        .unwrap();
+        let inputs = me_inputs(rx, Vec::new(), stores, None, &set);
+        let mut handle = spawn_routing_aux(inputs).unwrap();
         let clock = OutputClock::new(cadence).unwrap();
         let layout_tick = |i| AuxTick {
             index: i,
@@ -2625,7 +2574,7 @@ mod tests {
         // A body swap keeps composing into the same store.
         set.store(Arc::new(vec![MeLayoutCompose {
             key: Arc::from("layout:wall"),
-            body: body(2),
+            body: wall_body(2, vec![cell(0., 0., 0.5, 0.5, "cam")]),
             store: Arc::clone(&store),
         }]));
         tx.offer(layout_tick(2));
@@ -3248,7 +3197,15 @@ mod tests {
         let clock = OutputClock::new(Rational::new(25, 1)).unwrap();
         for index in 0..12_u64 {
             cam.publish(
-                Nv12Image::solid(1920, 1080, 40 + index as u8, 128, 128, canvas().color).unwrap(),
+                Nv12Image::solid(
+                    1920,
+                    1080,
+                    40_u8.saturating_add(u8::try_from(index).unwrap()),
+                    128,
+                    128,
+                    canvas().color,
+                )
+                .unwrap(),
                 clock.pts_at(index),
             );
             state.tick(
@@ -3260,7 +3217,7 @@ mod tests {
             );
             assert_eq!(
                 store.retained_frames(),
-                (index + 1).min(2) as usize,
+                usize::try_from(index.saturating_add(1).min(2)).unwrap(),
                 "no-reader ring at tick {index}"
             );
         }
