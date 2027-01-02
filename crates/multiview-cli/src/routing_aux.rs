@@ -2582,7 +2582,7 @@ mod tests {
         let white = Nv12Image::solid(1920, 1080, 235, 128, 128, canvas().color).unwrap();
         cam.publish(black.clone(), clock.pts_at(0));
         let initial = gradient(1920, 1080, canvas().color);
-        store.publish(initial, clock.pts_at(0));
+        store.publish(initial.clone(), clock.pts_at(0));
         tx.offer(layout_tick(0));
         assert!(wait_for(|| store.sequence() == 2));
         assert_eq!(
