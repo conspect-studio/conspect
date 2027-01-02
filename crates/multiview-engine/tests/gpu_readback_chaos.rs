@@ -1,5 +1,6 @@
 //! R3 chaos test for issue #395 (ADR-0109 §9): a hung / slow GPU readback
-//! never stalls Program.
+//! never stalls Program. The one-tick M/E layout-store boundary is covered by
+//! deterministic routing-aux tests; this simulated-GPU test does not exercise it.
 //!
 //! A real output-clock thread (`clock_thread::spawn` + `RealtimePacer` +
 //! `MonotonicTimeSource`) runs 30 fps over the GPU-free simulated GPU backend

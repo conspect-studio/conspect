@@ -444,7 +444,7 @@ This matrix describes declared behavior, not a claim of marker-based end-to-end 
 ## 3. In, around, through: layouts and buses inside each other (#243)
 
 **Layout-as-a-source.** An active layout aux canvas publishes each composed frame `Arc` into a
-`TileStore` with the reserved id `layout:<id>`, stamped at `T.pts`. That store goes into the catalogue
+`TileStore` with the reserved id `layout:<id>`, stamped at the exact PTS for `T+1`. That store goes into the catalogue
 store map, so:
 
 - the M/E's PVW and PGM can select `layout:NewsOne` like any source (ADR-0104 admission:
@@ -452,9 +452,7 @@ store map, so:
 - the fresh-frame take gate works unchanged (`state_at(...).is_live()` on that store);
 - the AUTO dissolve works unchanged (it is a full-canvas tile, `crates/multiview-engine/src/drive.rs:252`).
 
-**Latency.** The layout composed for tick T is published, stamped `T.pts`, after tick T's Program
-compose. Program at tick T+1 latches it (nearest-not-after, `crates/multiview-framestore/src/tile.rs:592`). So in steady state a
-layout on Program is **one tick (33 ms) behind** its own sources.
+**Latency.** The layout composed from inputs at tick T is stamped for the exact PTS of tick T+1. Program at tick T therefore keeps the prior layout; Program at T+1 latches the new one (nearest-not-after, `crates/multiview-framestore/src/tile.rs:592`). This preserves the one-tick delay even when aux completes before Program reads its stores. The stamp comes from `OutputClock::pts_at(T+1)`, not a rounded period.
 
 Under load the aux thread can lag, and Program then latches an older layout frame. The **actual**
 age is known per tick: `CompositedFrame::source_times` gives the stamp of the selected picture
@@ -610,7 +608,7 @@ source (PR 4) and the UI (PR 5).
   that acknowledgement before it is enqueued, so the drain that sees the command has the store;
   otherwise 503 `engine-busy`, key released.
 - **Compose.** The routing-aux thread composes each registered layout after the routed feeds with
-  its own `LayoutCanvas` (rebuilt when the body `Arc` changes; each body has its own store) and `publish_arc(frame, T.pts)`
+  its own `LayoutCanvas` (rebuilt when the body `Arc` changes; each body has its own store) and `publish_arc(frame, OutputClock::pts_at(T + 1))`
   into the `layout:<id>` store. The clock offers ticks while a routed feed **or** an M/E layout is
   active (second gate flag, `AuxTickSender::me_layout_flag`, owned by the registry). The halved-
   cadence back-off applies unchanged. Latency is one tick, as above.
@@ -1625,7 +1623,7 @@ The plan shows the arithmetic. A refused take returns 409 `capacity` with
 
 - Program is composed on the clock thread and never waits for the aux thread. Since #1156 the aux thread is woken before that compose (`before_compose`).
 - The aux thread runs at lower OS priority.
-- On the GPU, aux work is submitted only after Program's tick has been submitted.
+- Aux work may finish before or after Program reads the M/E store. The M/E picture uses the exact T+1 PTS, so timing cannot change Program's T sample. GPU queue contention still requires the R3 chaos test and release gate.
 - If the aux thread falls behind, it composes the newest waiting tick and skips the older ones, and ticks
   are dropped at a full capacity-4 channel (both counted as `routing.dropped_ticks`). Aux picture buses
   hold last-good on their picture bus. While a layout reads its own history, the thread takes every tick

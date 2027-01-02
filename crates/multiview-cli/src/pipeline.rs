@@ -4976,6 +4976,8 @@ impl Pipeline {
         let (aux_overlays, aux_signals) = self.aux_overlay_inputs(aux_tx.active_flag());
         let aux = crate::routing_aux::spawn_routing_aux(crate::routing_aux::AuxInputs {
             cadence: self.encode_cfg.cadence,
+            output_clock: multiview_engine::OutputClock::new(self.encode_cfg.cadence)
+                .map_err(|error| PipelineError::Engine(error.to_string()))?,
             rx: aux_rx,
             dropped: aux_tx.dropped_counter(),
             feeds: Arc::clone(&feeds),
@@ -4988,6 +4990,8 @@ impl Pipeline {
             me_layouts: has_preview.then(|| self.me_layouts.compose_set()),
             #[cfg(feature = "overlay")]
             overlays: Some(aux_overlays),
+            #[cfg(test)]
+            me_publish_gate: None,
         })
         .map_err(spawn_err)?;
         let base_force: Vec<Arc<AtomicU64>> = self
@@ -7686,7 +7690,7 @@ impl Pipeline {
                         Arc::clone(&self.bus_sizing.preview),
                     ]);
                     // The only clock-side routing duty: one non-blocking `try_send`
-                    // after a fresh compose, and only while a routed feed is active.
+                    // in `before_compose`, only while a routed feed or M/E layout is active.
                     // The engine run future is boxed (one allocation per run, never
                     // per tick) so the hook's state does not inflate this future.
                     let hook = multiview_engine::WithAuxTick {

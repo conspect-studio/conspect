@@ -18,6 +18,8 @@
 //!
 //! A routed stored layout (ADR-0108 slice 3) is an N-cell aux canvas composed
 //! here by the integer path of [`crate::aux_layout`], from the same stores.
+//! M/E source stores publish at T+1's exact rational PTS to preserve Program's
+//! one-tick delay, whether this worker finishes before or after Program reads.
 //!
 //! A feed may carry an output format (#342, [`AuxFormat`]): the tile is then
 //! composed directly at that size with that fit (contain, cover at an anchor,
@@ -27,8 +29,8 @@
 //!
 //! A stored layout registered as an M/E source (#307, [`MeLayoutCompose`]) is
 //! composed here too, after the routed feeds, with its own [`LayoutCanvas`]
-//! and published into its `layout:<id>` [`TileStore`] at the tick's pts; the
-//! Program drive samples that store like any source, one tick later. In
+//! and published into its `layout:<id>` [`TileStore`] at the next tick's exact
+//! PTS; the Program drive samples that store like any source, one tick later. In
 //! overlay builds it carries the same overlay bake as a routed layout.
 //!
 //! A panic in a tick body, or any other exit, raises `failed`; the consumer
@@ -54,7 +56,7 @@ use multiview_core::color::ColorInfo;
 use multiview_core::fabric::{Bus, CompileError, Execution, Graph, Plane, Producer, Tap};
 use multiview_core::presentation::PresentationWindow;
 use multiview_core::time::Rational;
-use multiview_engine::AuxTick;
+use multiview_engine::{AuxTick, OutputClock};
 use multiview_framestore::{SwapCell, TileStore};
 
 #[cfg(test)]
@@ -613,6 +615,11 @@ pub struct MeLayoutCompose {
 /// The registered M/E layout sources, replaced whole by the registry.
 pub type MeLayoutComposeSet = Arc<SwapCell<Arc<Vec<MeLayoutCompose>>>>;
 
+/// Return the exact output PTS after this aux tick.
+fn next_layout_pts(tick: AuxTick, clock: &OutputClock) -> MediaTime {
+    clock.pts_at(tick.index.saturating_add(1))
+}
+
 /// Resolve a source id to its store. Must see sources added at runtime and must
 /// never take a lock the clock holds (the pipeline passes a closure over the
 /// catalogue `SwapCell`).
@@ -668,6 +675,9 @@ pub struct RoutingAuxHandle {
 pub struct AuxInputs {
     /// Exact program cadence. The rounded back-off threshold is not a clock.
     pub cadence: Rational,
+    /// Canonical tick clock for layout-source stamps. Aux input tick T is
+    /// published at T+1 so Program keeps sampling the previous layout at T.
+    pub output_clock: OutputClock,
     /// Ticks from the clock.
     pub rx: Receiver<AuxTick>,
     /// The channel's dropped-tick counter: a waiting tick skipped for a newer
@@ -695,6 +705,71 @@ pub struct AuxInputs {
     /// published clean, as in builds without the `overlay` feature).
     #[cfg(feature = "overlay")]
     pub overlays: Option<crate::aux_overlays::AuxOverlayInputs>,
+    /// Test-only gate around the actual M/E store publication. It does not
+    /// change production scheduling or add a branch outside test builds.
+    #[cfg(test)]
+    pub me_publish_gate: Option<Arc<MePublishGate>>,
+}
+
+#[cfg(test)]
+pub struct MePublishGate {
+    before: std::sync::mpsc::Sender<()>,
+    before_ack: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    continue_publish: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    after: std::sync::mpsc::Sender<()>,
+    after_ack: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    continue_after: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    test_continue_publish: std::sync::mpsc::Sender<()>,
+    test_continue_after: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(test)]
+impl MePublishGate {
+    fn wait_before(&self) -> bool {
+        self.before.send(()).is_ok()
+            && self.continue_publish.lock().unwrap().recv_timeout(Duration::from_secs(3)).is_ok()
+    }
+
+    fn wait_after(&self) -> bool {
+        self.after.send(()).is_ok()
+            && self.continue_after.lock().unwrap().recv_timeout(Duration::from_secs(3)).is_ok()
+    }
+}
+
+#[cfg(test)]
+impl MePublishGate {
+    fn new() -> Arc<Self> {
+        let (before_tx, before_rx) = std::sync::mpsc::channel();
+        let (continue_publish_tx, continue_publish_rx) = std::sync::mpsc::channel();
+        let (after_tx, after_rx) = std::sync::mpsc::channel();
+        let (continue_after_tx, continue_after_rx) = std::sync::mpsc::channel();
+        Arc::new(Self {
+            before: before_tx,
+            before_ack: std::sync::Mutex::new(before_rx),
+            continue_publish: std::sync::Mutex::new(continue_publish_rx),
+            after: after_tx,
+            after_ack: std::sync::Mutex::new(after_rx),
+            continue_after: std::sync::Mutex::new(continue_after_rx),
+            test_continue_publish: continue_publish_tx,
+            test_continue_after: continue_after_tx,
+        })
+    }
+
+    fn wait_publish_start(&self) -> bool {
+        self.before_ack.lock().unwrap().recv_timeout(Duration::from_secs(3)).is_ok()
+    }
+
+    fn release_publish(&self) {
+        let _ = self.test_continue_publish.send(());
+    }
+
+    fn wait_publish_done(&self) -> bool {
+        self.after_ack.lock().unwrap().recv_timeout(Duration::from_secs(3)).is_ok()
+    }
+
+    fn release_done(&self) {
+        let _ = self.test_continue_after.send(());
+    }
 }
 
 /// Program's lateness histogram, published once Program runs (the slot the
@@ -1265,7 +1340,7 @@ enum BakeTarget {
         generation: u64,
     },
     /// An M/E layout source's `layout:<id>` store (its state lives in
-    /// `per_me_layout`), published at the tick's pts.
+    /// `per_me_layout`), published at the next tick's exact PTS.
     MeStore { store: Arc<TileStore<Nv12Image>> },
 }
 
@@ -1531,8 +1606,9 @@ impl AuxState {
             tracing::error!(%error, "invalid aux video graph");
             return;
         }
-        // Latch preview once across all output formats. A layout bus is an
-        // edge from this tick's M/E render, not a one-tick frame store.
+        // Latch preview once across all output formats. When it names an M/E
+        // store, the current render is routed directly to aux output, while
+        // Program's store read stays one tick behind.
         let preview = inputs.preview_selection.as_ref().and_then(|s| s.load());
         let mut delayed_reads = false;
         let Some(mut plan) = self.source_plan.take() else {
@@ -1747,9 +1823,20 @@ impl AuxState {
                     }
                 }
                 BakeTarget::MeStore { store } => {
-                    store.publish_arc(Arc::clone(&frame), tick.pts);
-                    // Latch our own frame (see `compose_me_layouts`).
-                    let _ = store.state_at(tick.pts);
+                    #[cfg(test)]
+                    if let Some(gate) = &inputs.me_publish_gate {
+                        assert!(gate.wait_before(), "test released pre-publish gate");
+                    }
+                    store.publish_arc(
+                        Arc::clone(&frame),
+                        next_layout_pts(tick, &inputs.output_clock),
+                    );
+                    #[cfg(test)]
+                    if let Some(gate) = &inputs.me_publish_gate {
+                        assert!(gate.wait_after(), "test released post-publish gate");
+                    }
+                    // Do not latch the future-stamped frame before Program
+                    // samples the prior picture at this tick boundary.
                     if let Some(entry) = self.per_me_layout.get_mut(&item.key) {
                         entry.rendered = Some(frame);
                         entry.canvas = Some(item.canvas);
@@ -1809,11 +1896,10 @@ impl AuxState {
 
 impl AuxState {
     /// Compose every stored layout registered as an M/E source into its
-    /// store at `tick.pts` (#307). Per-key state is forgotten for keys that
-    /// left the set; a body swap (another `Arc`) rebuilds that key's canvas
-    /// and (overlay builds) its overlay bake. A layout with overlays is
-    /// published after its bake this tick (`bake_layouts`), exactly like a
-    /// routed layout; one without is published now.
+    /// store at the next tick's exact PTS (#307). Per-key state is forgotten
+    /// for keys that left the set; a body swap rebuilds that key's canvas and
+    /// overlay bake. A layout with overlays publishes after its bake, with the
+    /// same next-tick stamp as a layout without overlays.
     fn compose_me_layouts(&mut self, inputs: &AuxInputs, tick: AuxTick, set: &[MeLayoutCompose]) {
         for (index, entry) in set.iter().enumerate() {
             let slot = self.layout_plan.mixer.get(index).copied().flatten();
@@ -1899,12 +1985,18 @@ impl AuxState {
                 continue;
             }
             layout_state.rendered = Some(Arc::clone(&picture));
-            entry.store.publish_arc(picture, tick.pts);
-            // Latch our own frame: a registered layout that no bus reads yet
-            // (patched to an input only) still lets the store prune its ring,
-            // so the canvas's four buffers keep recycling. Program reads at a
-            // later tick and never needs an older frame.
-            let _ = entry.store.state_at(tick.pts);
+            #[cfg(test)]
+            if let Some(gate) = &inputs.me_publish_gate {
+                assert!(gate.wait_before(), "test released pre-publish gate");
+            }
+            entry.store
+                .publish_arc(picture, next_layout_pts(tick, &inputs.output_clock));
+            #[cfg(test)]
+            if let Some(gate) = &inputs.me_publish_gate {
+                assert!(gate.wait_after(), "test released post-publish gate");
+            }
+            // Do not advance the prune watermark: Program still needs the
+            // prior picture at this tick, even when aux finishes early.
         }
     }
 
@@ -2363,6 +2455,7 @@ mod tests {
     ) -> (multiview_engine::AuxTickSender, RoutingAuxHandle) {
         let (tx, rx) = aux_tick_channel();
         tx.active_flag().store(true, Ordering::Release);
+        let cadence = Rational::new(30_000, 1001);
         let handle = spawn_routing_aux(AuxInputs {
             rx,
             dropped: Arc::default(),
@@ -2377,21 +2470,24 @@ mod tests {
                 background: [16, 128, 128],
             },
             program_lateness: None,
-            cadence: Rational::new(30_000, 1001),
+            cadence,
+            output_clock: OutputClock::new(cadence).unwrap(),
             tick_ns: 0,
             me_layouts: None,
             #[cfg(feature = "overlay")]
             overlays: None,
+            #[cfg(test)]
+            me_publish_gate: None,
         })
         .unwrap();
         (tx, handle)
     }
 
     /// A stored layout registered as an M/E source (#307) is composed into
-    /// its `layout:<id>` store at the tick's pts with no routed feed; a body
-    /// swap rebuilds its canvas; a key that leaves the set is no longer fed.
+    /// its `layout:<id>` store at the next exact output PTS; Program still
+    /// reads the previous picture at the compose tick.
     #[test]
-    fn me_layouts_compose_into_their_store_at_the_tick_pts() {
+    fn me_layouts_publish_at_next_exact_pts_and_program_keeps_prior_picture() {
         let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
         let lookup_store = Arc::clone(&cam);
         let stores: StoreLookup =
@@ -2434,6 +2530,7 @@ mod tests {
         let (tx, rx) = aux_tick_channel();
         // Only the M/E flag: no routed feed is active.
         tx.me_layout_flag().store(true, Ordering::Release);
+        let cadence = Rational::new(30_000, 1001);
         let mut handle = spawn_routing_aux(AuxInputs {
             rx,
             dropped: Arc::default(),
@@ -2448,41 +2545,176 @@ mod tests {
                 background: [16, 128, 128],
             },
             program_lateness: None,
-            cadence: Rational::new(30_000, 1001),
+            cadence,
+            output_clock: OutputClock::new(cadence).unwrap(),
             tick_ns: 0,
             me_layouts: Some(Arc::clone(&set)),
             #[cfg(feature = "overlay")]
             overlays: None,
+            #[cfg(test)]
+            me_publish_gate: None,
         })
         .unwrap();
-        cam.publish(gradient(1920, 1080, canvas().color), tick(0).pts);
-        tx.offer(tick(0));
-        // `sequence()` moves before the ring append and the arrival stamp
-        // (publish order), so wait for what is asserted: a readable frame.
-        assert!(wait_for(|| store.read_at(tick(0).pts).frame().is_some()));
-        assert_eq!(store.sequence(), 1);
-        let read = store.read_at(tick(0).pts);
-        let frame = read.frame().expect("composed at the tick pts").clone();
+        let clock = OutputClock::new(cadence).unwrap();
+        let layout_tick = |i| AuxTick {
+            index: i,
+            pts: clock.pts_at(i),
+        };
+        let black = gradient(1920, 1080, canvas().color);
+        let white = Nv12Image::solid(1920, 1080, 235, 128, 128, canvas().color).unwrap();
+        cam.publish(Arc::clone(&black), clock.pts_at(0));
+        let initial = gradient(1920, 1080, canvas().color);
+        store.publish(initial, clock.pts_at(0));
+        tx.offer(layout_tick(0));
+        assert!(wait_for(|| store.sequence() == 2));
+        assert_eq!(
+            store.read_at(clock.pts_at(0)).frame().unwrap().y_plane()[0],
+            initial.y_plane()[0]
+        );
+        assert_eq!(
+            store.read_at(clock.pts_at(1)).frame().unwrap().y_plane()[0],
+            black.y_plane()[0]
+        );
+        let frame = store
+            .read_at(clock.pts_at(1))
+            .frame()
+            .expect("new layout at next tick PTS")
+            .clone();
         assert_eq!((frame.width(), frame.height()), (1920, 1080));
-        assert!(store.state_at(tick(0).pts).is_live());
-        // A body swap (a live edit) keeps composing into the same store.
+        assert!(store.state_at(clock.pts_at(0)).is_live());
+        // A late source picture remains unavailable at T and appears at T+1.
+        cam.publish(white, clock.pts_at(1));
+        tx.offer(layout_tick(1));
+        assert!(wait_for(|| store.sequence() == 3));
+        assert_eq!(
+            store.read_at(clock.pts_at(1)).frame().unwrap().y_plane()[0],
+            black.y_plane()[0]
+        );
+        assert_eq!(
+            store.read_at(clock.pts_at(2)).frame().unwrap().y_plane()[0],
+            235
+        );
+        // A body swap keeps composing into the same store.
         set.store(Arc::new(vec![MeLayoutCompose {
             key: Arc::from("layout:wall"),
             body: body(2),
             store: Arc::clone(&store),
         }]));
-        tx.offer(tick(1));
-        assert!(wait_for(|| store.sequence() == 2
-            && store.read_at(tick(1).pts).frame().is_some()
-            && store.state_at(tick(1).pts).is_live()));
+        tx.offer(layout_tick(2));
+        assert!(wait_for(|| store.sequence() == 4
+            && store.read_at(clock.pts_at(3)).frame().is_some()
+            && store.state_at(clock.pts_at(2)).is_live()));
         // Unregistered: the store is no longer fed (it ages on Program).
         set.store(Arc::new(Vec::new()));
-        tx.offer(tick(2));
-        tx.offer(tick(3));
+        tx.offer(layout_tick(3));
+        tx.offer(layout_tick(4));
         drop(tx);
         join_ended(&mut handle);
         assert!(handle.failed.load(Ordering::Acquire));
-        assert_eq!(store.sequence(), 2, "a removed key is not fed");
+        assert_eq!(store.sequence(), 4, "a removed key is not fed");
+    }
+
+    #[test]
+    fn layout_store_next_pts_is_exact_at_integer_and_fractional_rates() {
+        for cadence in [Rational::new(25, 1), Rational::new(30_000, 1001)] {
+            let clock = OutputClock::new(cadence).unwrap();
+            for index in [0, 1, 2, 3, 17, 299, 300] {
+                let tick = AuxTick {
+                    index,
+                    pts: clock.pts_at(index),
+                };
+                assert_eq!(
+                    next_layout_pts(tick, &clock),
+                    clock.pts_at(index + 1),
+                    "cadence {}/{} tick {index}",
+                    cadence.num,
+                    cadence.den
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn me_program_boundary_is_deterministic_for_fast_and_late_aux() {
+        for cadence in [Rational::new(25, 1), Rational::new(30_000, 1001)] {
+            for aux_first in [false, true] {
+                let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+                let lookup_store = Arc::clone(&cam);
+                let stores: StoreLookup = Arc::new(move |id: &str| {
+                    (id == "cam").then(|| Arc::clone(&lookup_store))
+                });
+                let store = Arc::new(TileStore::<Nv12Image>::with_defaults("layout:wall"));
+                let set: MeLayoutComposeSet = Arc::new(SwapCell::from_pointee(vec![MeLayoutCompose {
+                    key: Arc::from("layout:wall"),
+                    body: wall_body(1, vec![cell(0., 0., 1., 1., "cam")]),
+                    store: Arc::clone(&store),
+                }]));
+                let (tx, rx) = aux_tick_channel();
+                tx.me_layout_flag().store(true, Ordering::Release);
+                let gate = MePublishGate::new();
+                let (compose_seen_tx, compose_seen_rx) = std::sync::mpsc::channel();
+                let stores_for_worker = Arc::clone(&stores);
+                let inputs = AuxInputs {
+                    rx,
+                    dropped: Arc::default(),
+                    feeds: Arc::new(SwapCell::from_pointee(Vec::new())),
+                    stores: Arc::new(move |id| {
+                        let store = stores_for_worker(id)?;
+                        if id == "cam" {
+                            let _ = compose_seen_tx.send(());
+                        }
+                        Some(store)
+                    }),
+                    preview_selection: None,
+                    canvas: canvas(),
+                    layout_canvas: crate::aux_layout::LayoutCanvasSpec {
+                        width: 1920,
+                        height: 1080,
+                        color: CanvasColor::default(),
+                        background: [16, 128, 128],
+                    },
+                    program_lateness: None,
+                    cadence,
+                    output_clock: OutputClock::new(cadence).unwrap(),
+                    tick_ns: 0,
+                    me_layouts: Some(Arc::clone(&set)),
+                    #[cfg(feature = "overlay")]
+                    overlays: None,
+                    me_publish_gate: Some(Arc::clone(&gate)),
+                };
+                let mut handle = spawn_routing_aux(inputs).unwrap();
+                let clock = OutputClock::new(cadence).unwrap();
+                let previous = gradient(1920, 1080, canvas().color);
+                let next = Nv12Image::solid(1920, 1080, 235, 128, 128, canvas().color).unwrap();
+                store.publish(Arc::clone(&previous), clock.pts_at(0));
+                cam.publish(Arc::clone(&next), clock.pts_at(0));
+                tx.offer(AuxTick { index: 0, pts: clock.pts_at(0) });
+                assert!(compose_seen_rx.recv_timeout(Duration::from_secs(3)).is_ok());
+
+                assert!(gate.wait_publish_start(), "aux reached publish boundary");
+                if aux_first {
+                    gate.release_publish();
+                    assert!(gate.wait_publish_done(), "fast aux published before Program");
+                    let program_t = store.read_at(clock.pts_at(0));
+                    assert_eq!(program_t.frame().unwrap().y_plane()[0], previous.y_plane()[0]);
+                    gate.release_done();
+                    let program_t1 = store.read_at(clock.pts_at(1));
+                    assert_eq!(program_t1.frame().unwrap().y_plane()[0], 235);
+                } else {
+                    let program_t = store.read_at(clock.pts_at(0));
+                    assert_eq!(program_t.frame().unwrap().y_plane()[0], previous.y_plane()[0]);
+                    gate.release_publish();
+                    assert!(gate.wait_publish_done(), "late aux published after Program");
+                    let program_t1 = store.read_at(clock.pts_at(1));
+                    assert_eq!(program_t1.frame().unwrap().y_plane()[0], 235);
+                    gate.release_done();
+                }
+                assert_eq!(store.sequence(), 2);
+                drop(tx);
+                join_ended(&mut handle);
+                assert!(handle.failed.load(Ordering::Acquire));
+            }
+        }
     }
 
     fn wall_body(
@@ -2543,11 +2775,14 @@ mod tests {
                 background: [16, 128, 128],
             },
             program_lateness: None,
-            cadence: Rational::new(30_000, 1001),
+            cadence,
+            output_clock: OutputClock::new(cadence).unwrap(),
             tick_ns: 0,
             me_layouts: Some(Arc::clone(set)),
             #[cfg(feature = "overlay")]
             overlays: None,
+            #[cfg(test)]
+            me_publish_gate: None,
         }
     }
 
@@ -2778,7 +3013,7 @@ mod tests {
             assert_eq!(current.tick, 1);
             assert!(Arc::ptr_eq(&frame, &current.frame));
         }
-        let current = me.read_at(tick(1).pts);
+        let current = me.read_at(tick(2).pts);
         let y = current.frame().unwrap().y_plane();
         assert_eq!(y.get(..960), y.get(960..1920));
         assert!(y.iter().any(|&sample| sample != 16));
@@ -3002,7 +3237,11 @@ mod tests {
             .unwrap();
             cam.publish(frame, tick(i).pts);
             state.tick(&inputs, tick(i));
-            let current = wall.read_at(tick(i).pts);
+            let current = wall.read_at(
+                OutputClock::new(Rational::new(30_000, 1001))
+                    .unwrap()
+                    .pts_at(i.saturating_add(1)),
+            );
             for route in [&feed, &direct] {
                 let published = route.slot.latest.load().expect("no one-tick warmup");
                 assert_eq!(published.tick, i);
@@ -3343,7 +3582,7 @@ mod tests {
         assert_eq!(y[1079 * w + 1919], 16, "background luma bottom-right");
         let (cell_y, cell_x) = (100_usize, 100_usize);
         assert_ne!(y[cell_y * w + cell_x], 16, "the cam is drawn in its cell");
-        let composed = wall.read_at(tick(0).pts);
+        let composed = wall.read_at(OutputClock::new(Rational::new(30_000, 1001)).unwrap().pts_at(1));
         assert_eq!(
             composed.frame().unwrap().y_plane(),
             y,
@@ -3392,7 +3631,8 @@ mod tests {
     fn first_me_frame_ready(store: &TileStore<Nv12Image>) -> bool {
         // Single offered tick, no replacement or clear. Observe the ring we
         // will assert against, without advancing its latch while waiting.
-        store.sequence() > 0 && store.peek_picture(tick(0).pts).is_some()
+        let clock = OutputClock::new(Rational::new(30_000, 1001)).unwrap();
+        store.sequence() > 0 && store.peek_picture(clock.pts_at(1)).is_some()
     }
 
     #[test]
@@ -3405,11 +3645,12 @@ mod tests {
         assert_eq!(store.sequence(), 1);
         assert!(store.read_at(tick(0).pts).frame().is_none());
         assert!(!first_me_frame_ready(&store));
-        store.publish_arc(Arc::clone(&frame), tick(0).pts);
+        let clock = OutputClock::new(Rational::new(30_000, 1001)).unwrap();
+        store.publish_arc(Arc::clone(&frame), clock.pts_at(1));
         assert!(first_me_frame_ready(&store));
         assert!(Arc::ptr_eq(
             &frame,
-            store.read_at(tick(0).pts).frame().unwrap()
+            store.read_at(clock.pts_at(1)).frame().unwrap()
         ));
     }
 
@@ -3444,7 +3685,8 @@ mod tests {
             || first_slot.latest.load().is_some() && first_me_frame_ready(&layout_store)
         ));
         let output = first_slot.latest.load().unwrap();
-        let me_read = layout_store.read_at(tick(0).pts);
+        let clock = OutputClock::new(Rational::new(30_000, 1001)).unwrap();
+        let me_read = layout_store.read_at(clock.pts_at(1));
         let me = me_read.frame().unwrap();
         assert!(
             Arc::ptr_eq(&output.frame, me),
@@ -3586,9 +3828,9 @@ mod tests {
         let cam_frame = gradient(1920, 1080, canvas().color);
         cam.publish(cam_frame.clone(), tick(0).pts);
         tx.offer(tick(0));
-        assert!(wait_for(|| wall.read_at(tick(0).pts).frame().is_some()));
+        assert!(wait_for(|| wall.read_at(tick(1).pts).frame().is_some()));
         let before = wall
-            .read_at(tick(0).pts)
+            .read_at(tick(1).pts)
             .frame()
             .unwrap()
             .y_plane()
@@ -3608,11 +3850,11 @@ mod tests {
         // The ring append follows the sequence bump: wait for the frame.
         assert!(wait_for(|| wall.sequence() == 2
             && wall
-                .read_at(tick(1).pts)
+                .read_at(tick(2).pts)
                 .frame()
                 .is_some_and(|f| f.y_plane()[1000 * 1920 + 1800] != 16)));
         let after = wall
-            .read_at(tick(1).pts)
+            .read_at(tick(2).pts)
             .frame()
             .unwrap()
             .y_plane()
@@ -3647,9 +3889,10 @@ mod tests {
     }
 
     fn tick(i: u64) -> AuxTick {
+        let clock = OutputClock::new(Rational::new(30_000, 1001)).unwrap();
         AuxTick {
             index: i,
-            pts: MediaTime::from_nanos(i64::try_from(i).unwrap() * 33_366_666),
+            pts: clock.pts_at(i),
         }
     }
 
@@ -3854,10 +4097,13 @@ mod tests {
             },
             program_lateness: None,
             cadence: Rational::new(25, 1),
+            output_clock: OutputClock::new(Rational::new(25, 1)).unwrap(),
             tick_ns: 0,
             me_layouts: None,
             #[cfg(feature = "overlay")]
             overlays: None,
+            #[cfg(test)]
+            me_publish_gate: None,
         };
         let mut handle = spawn_routing_aux(inputs).unwrap();
         let failed = Arc::clone(&handle.failed);
@@ -4512,7 +4758,8 @@ codec = "h264"
                 background: [16, 128, 128],
             },
             program_lateness: None,
-            cadence: Rational::new(30_000, 1001),
+            cadence,
+            output_clock: OutputClock::new(cadence).unwrap(),
             tick_ns: 0,
             me_layouts: None,
             overlays: Some(crate::aux_overlays::AuxOverlayInputs {
@@ -4525,6 +4772,8 @@ codec = "h264"
                 canvas_color: color,
                 source_probes: Arc::default(),
             }),
+            #[cfg(test)]
+            me_publish_gate: None,
         })
         .unwrap();
         let frame = |luma: u8| {
@@ -4605,7 +4854,8 @@ codec = "h264"
             canvas: canvas(),
             layout_canvas: fx::spec(1920, 1080),
             program_lateness: None,
-            cadence: Rational::new(30_000, 1001),
+            cadence,
+            output_clock: OutputClock::new(cadence).unwrap(),
             tick_ns: 0,
             me_layouts: None,
             overlays: Some(crate::aux_overlays::AuxOverlayInputs {
@@ -4618,6 +4868,8 @@ codec = "h264"
                 canvas_color: CanvasColor::default(),
                 source_probes: Arc::default(),
             }),
+            #[cfg(test)]
+            me_publish_gate: None,
         })
         .unwrap();
         (tx, handle)
@@ -4842,7 +5094,7 @@ codec = "h264"
 
     /// LEAD-NOTE (overlay builds): an M/E layout source carries the same
     /// overlay bake as a routed layout. With its layers on, the picture
-    /// published into its `layout:<id>` store at the tick's pts carries the
+    /// published into its `layout:<id>` store at the next tick's exact PTS carries the
     /// per-cell chrome (it differs from the clean compose); with every layer
     /// off the store gets exactly the clean compose, as before.
     #[cfg(feature = "overlay")]
@@ -4858,16 +5110,21 @@ codec = "h264"
         let (tx, handle, overlays) = spawn_me_baking(&set, Arc::clone(&stores));
         for i in 0..3 {
             tx.offer(tick(i));
+            let next = OutputClock::new(Rational::new(30_000, 1001))
+                .unwrap()
+                .pts_at(i + 1);
             assert!(
-                wait_for(|| baked_store.read_at(tick(i).pts).frame().is_some()
-                    && clean_store.read_at(tick(i).pts).frame().is_some()
+                wait_for(|| baked_store.read_at(next).frame().is_some()
+                    && clean_store.read_at(next).frame().is_some()
                     && baked_store.sequence() == i + 1
                     && clean_store.sequence() == i + 1),
                 "tick {i}: both M/E layouts published"
             );
         }
         assert!(!handle.failed.load(Ordering::Acquire));
-        let pts = tick(2).pts;
+        let pts = OutputClock::new(Rational::new(30_000, 1001))
+            .unwrap()
+            .pts_at(3);
         assert!(baked_store.state_at(pts).is_live());
         let expected_baked = clean_compose(&baked_body, &lookup, pts);
         let got_baked = baked_store.read_at(pts).frame().unwrap().y_plane().to_vec();
