@@ -848,7 +848,7 @@ mod publication_tests {
     }
 
     #[test]
-    fn prune_through_uses_newest_eligible_entry_after_timeline_reanchor() {
+    fn prune_through_ignores_old_timeline_and_tracks_backwards_reanchor() {
         let store = TileStore::with_defaults("layout:reanchor");
         let t0 = MediaTime::from_nanos(0);
         let t1 = MediaTime::from_nanos(40);
@@ -856,19 +856,32 @@ mod publication_tests {
         store.publish(1, t0);
         store.publish(2, t1);
         store.begin_timeline();
+
+        // A cutoff matching only old-timeline entries must not advance the
+        // writer watermark before the new timeline has published anything.
+        assert!(!store.prune_through(t2));
+        assert_eq!(
+            store.latch_watermark_seq.load(Ordering::Relaxed),
+            NO_LATCH_SEQ
+        );
+        assert_eq!(store.retained_frames(), 0);
+
         store.publish(3, t0);
         store.publish(4, t1);
-
         assert!(store.prune_through(t0));
         assert_eq!(store.latch_watermark_seq.load(Ordering::Relaxed), 3);
-        assert!(!store.prune_through(t2));
-        assert_eq!(store.latch_watermark_seq.load(Ordering::Relaxed), 3);
-        assert_eq!(store.retained_frames(), 4);
-        store.publish(5, MediaTime::from_nanos(0));
+        assert_eq!(store.retained_frames(), 2);
+        assert!(store.prune_through(t1));
+        assert_eq!(store.latch_watermark_seq.load(Ordering::Relaxed), 4);
+        assert_eq!(store.retained_frames(), 2);
+
+        // A backwards stamp starts another timeline; old high-time frames are
+        // discarded, and the current-timeline frame is the only eligible one.
+        store.publish(5, t0);
         assert_eq!(store.retained_frames(), 1);
         assert!(store.prune_through(t0));
         assert_eq!(store.latch_watermark_seq.load(Ordering::Relaxed), 5);
-        assert_eq!(store.read_at(t1).frame().map(|frame| **frame), Some(4));
+        assert_eq!(store.read_at(t0).frame().map(|frame| **frame), Some(5));
     }
 
     #[test]
